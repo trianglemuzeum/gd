@@ -1,4 +1,4 @@
-# Autopilot 2.2 (Geometry Dash 2.2091, Geode 6)
+# Autopilot 2.3 (Geometry Dash 2.2091, Geode 6)
 
 A Geode mod with assists that make hard parts easier, plus an Autopilot that can play classic
 levels by itself.
@@ -11,6 +11,8 @@ Press **F7** in a level (or use the gear button on the pause screen) to open the
 |---|---|
 | **Q** (hold) | **Straight fly.** Ship, wave, UFO and swing hold the height they were at when you pressed it. The UFO bobs a little, because every tap is a full hop. |
 | (automatic) | **Wave spam assist.** When you spam in wave, the zig-zag is evened out and sped up (25 clicks a second by default, adjustable). The wave still goes where you steer it, just straighter. It stops the moment you stop spamming. |
+| (automatic) | **Ship spam assist (light).** When you spam in ship, uneven clicks are smoothed a little so it bobs less. It still reacts to every click straight away. |
+| (automatic) | **Click leniency.** Let go up to about 25 ms before an orb or a landing and the click still counts. Set it in ticks, or 0 to turn it off. |
 | **E** | **Slow motion** on/off. The music slows down with it. Speed is in the settings. |
 | **F** | **Freeze** the level. Then **G** moves it one tick (1/240 s) at a time. |
 | **F8** | **Autopilot** on/off. |
