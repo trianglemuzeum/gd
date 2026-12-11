@@ -1,0 +1,106 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"id": "you.autopilot",
+	"name": "Autopilot",
+	"version": "v1.0.0",
+	"developer": "You",
+	"description": "Plays classic levels by itself with human-looking timing.",
+	"settings": {
+		"start-on": {
+			"type": "bool",
+			"name": "Start on",
+			"description": "The bot is on when the game starts. You can flip it any time with the toggle key.",
+			"default": true
+		},
+		"toggle-key": {
+			"type": "keybind",
+			"name": "Toggle key",
+			"description": "Turns the bot on or off, even in the middle of a level.",
+			"default": "F8",
+			"category": "gameplay"
+		},
+		"show-popup": {
+			"type": "bool",
+			"name": "Show on/off popup",
+			"description": "Shows a small popup when you press the toggle key. Turn this off before anyone is watching.",
+			"default": true
+		},
+		"block-clicks": {
+			"type": "bool",
+			"name": "Ignore my clicks while on",
+			"description": "While the bot is on, your own clicks do nothing, so you can click along for show without messing it up.",
+			"default": true
+		},
+		"human-timing": {
+			"type": "bool",
+			"name": "Human timing",
+			"description": "Spreads clicks around inside the safe window and varies how long each click is held, instead of always clicking on the last possible tick.",
+			"default": true
+		},
+		"timing-spread": {
+			"type": "int",
+			"name": "Timing spread (ticks)",
+			"description": "How far a click may move away from the last safe moment. The game runs 240 ticks per second, so 12 is about 50 ms.",
+			"default": 12,
+			"min": 0,
+			"max": 30
+		},
+		"min-hold": {
+			"type": "int",
+			"name": "Shortest click (ticks)",
+			"description": "Shortest press or release the bot uses when it has a choice. Real clicks are rarely shorter than about 8 ticks.",
+			"default": 8,
+			"min": 1,
+			"max": 24
+		},
+		"hold-variation": {
+			"type": "int",
+			"name": "Click length variation (ticks)",
+			"description": "Random extra length added to clicks when it's safe to hold longer.",
+			"default": 12,
+			"min": 0,
+			"max": 30
+		},
+		"learn": {
+			"type": "bool",
+			"name": "Learn from deaths",
+			"description": "Remembers where it died while you're in the level and steers around that spot on the next attempt.",
+			"default": true
+		},
+		"fake-grind": {
+			"type": "int",
+			"name": "Fake grind attempts",
+			"description": "Throws this many attempts on purpose at random spots, getting further each time, before going for the win. 0 turns it off. Only in normal mode.",
+			"default": 0,
+			"min": 0,
+			"max": 40
+		},
+		"look-ahead": {
+			"type": "int",
+			"name": "Look-ahead (ticks)",
+			"description": "How far ahead the bot plans. Higher handles harder parts but uses more CPU. 180 is three quarters of a second.",
+			"default": 180,
+			"min": 60,
+			"max": 360
+		},
+		"decision-step": {
+			"type": "int",
+			"name": "Decision step (ticks)",
+			"description": "How often the planner can change its mind. Lower is more precise but slower.",
+			"default": 3,
+			"min": 2,
+			"max": 8
+		},
+		"time-budget": {
+			"type": "float",
+			"name": "Planning time budget (ms)",
+			"description": "The most time one plan may take. Lower this if the game stutters.",
+			"default": 4.0,
+			"min": 1.0,
+			"max": 12.0
+		}
+	}
+}
