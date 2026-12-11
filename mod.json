@@ -5,33 +5,102 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.0.0",
+	"version": "v2.1.0",
 	"developer": "You",
-	"description": "Solves a classic level with the real game engine, then plays it with human-looking timing.",
+	"description": "Autopilot plus assists: straight fly, smaller hitboxes, slow motion, frame stepping and hitbox display.",
 	"settings": {
-		"start-on": {
+		"menu-key": {
+			"type": "keybind",
+			"name": "Open this menu",
+			"description": "Pauses the level and opens these settings. There's also a button on the pause screen.",
+			"default": "F7",
+			"category": "gameplay"
+		},
+		"show-status": {
 			"type": "bool",
-			"name": "Start on",
-			"description": "The bot is on when the game starts. You can flip it any time with the toggle key.",
+			"name": "Show status line",
+			"description": "A small line in the top-left corner of a level showing which assists are on. Turn it off before recording.",
 			"default": true
+		},
+		"straight-fly-key": {
+			"type": "keybind",
+			"name": "Straight fly (hold)",
+			"description": "While you hold this, ship, wave, UFO and swing stay at the height they were at when you pressed it. Your own clicks are ignored while it's flying for you.",
+			"default": "Q",
+			"category": "gameplay"
+		},
+		"hitbox-size": {
+			"type": "int",
+			"name": "Hitbox size (%)",
+			"description": "Shrinks your hitbox against spikes, saws and other hazards. 100 is normal. Blocks are unchanged. Only applies when you play, not Autopilot.",
+			"default": 100,
+			"min": 10,
+			"max": 100
+		},
+		"slowmo-key": {
+			"type": "keybind",
+			"name": "Slow motion on/off",
+			"description": "Turns slow motion on or off. The music slows down with it.",
+			"default": "E",
+			"category": "gameplay"
+		},
+		"slowmo-speed": {
+			"type": "float",
+			"name": "Slow motion speed",
+			"description": "Game speed while slow motion is on. 0.5 is half speed.",
+			"default": 0.5,
+			"min": 0.1,
+			"max": 1.0
+		},
+		"freeze-key": {
+			"type": "keybind",
+			"name": "Freeze on/off",
+			"description": "Freezes the level so you can step through it one tick at a time.",
+			"default": "F",
+			"category": "gameplay"
+		},
+		"step-key": {
+			"type": "keybind",
+			"name": "Step one tick",
+			"description": "While frozen, moves the level forward by one tick (1/240 of a second). Hold it to keep stepping.",
+			"default": "G",
+			"category": "gameplay"
+		},
+		"show-hitboxes": {
+			"type": "bool",
+			"name": "Show hitboxes",
+			"description": "Draws hitboxes in every level. With a smaller hitbox size, your real hitbox is drawn in green.",
+			"default": false
+		},
+		"hitboxes-on-death": {
+			"type": "bool",
+			"name": "Show hitboxes when you die",
+			"description": "Draws hitboxes only after a death, so you can see what killed you.",
+			"default": false
+		},
+		"autopilot-on-start": {
+			"type": "bool",
+			"name": "Autopilot on when the game starts",
+			"description": "Turn this on to have Autopilot play levels by itself straight away. Otherwise turn it on with the Autopilot key.",
+			"default": false
 		},
 		"toggle-key": {
 			"type": "keybind",
-			"name": "Toggle key",
-			"description": "Turns the bot on or off, even in the middle of a level.",
+			"name": "Autopilot on/off",
+			"description": "Turns Autopilot on or off, even in the middle of a level.",
 			"default": "F8",
 			"category": "gameplay"
 		},
 		"show-popup": {
 			"type": "bool",
-			"name": "Show on/off popup",
+			"name": "Show popups",
 			"description": "Shows small popups (on/off, solved, problems). Turn this off before anyone is watching.",
 			"default": true
 		},
 		"block-clicks": {
 			"type": "bool",
 			"name": "Ignore my clicks while on",
-			"description": "While the bot is on, your own clicks do nothing, so you can click along for show without messing it up.",
+			"description": "While Autopilot plays, your own clicks do nothing, so you can click along for show.",
 			"default": true
 		},
 		"human-timing": {
