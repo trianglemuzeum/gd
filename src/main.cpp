@@ -17,10 +17,12 @@
 #include <Geode/loader/SettingV3.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/GameObject.hpp>
+#include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/HardStreak.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/RingObject.hpp>
+#include <Geode/ui/GeodeUI.hpp>
 #include <Geode/ui/Notification.hpp>
 
 #include <algorithm>
@@ -59,13 +61,19 @@ struct Settings {
     int step = 2;
     int variants = 3;
     double sliceMs = 60.0;
+    // assists
+    bool showStatus = true;
+    int hitboxScale = 100;
+    double slowSpeed = 0.5;
+    bool showHitboxes = false;
+    bool hitboxesOnDeath = false;
 };
 
 static Settings S;
 
 static void loadSettings() {
     auto mod = Mod::get();
-    S.startOn = mod->getSettingValue<bool>("start-on");
+    S.startOn = mod->getSettingValue<bool>("autopilot-on-start");
     S.popup = mod->getSettingValue<bool>("show-popup");
     S.blockClicks = mod->getSettingValue<bool>("block-clicks");
     S.human = mod->getSettingValue<bool>("human-timing");
@@ -77,6 +85,11 @@ static void loadSettings() {
     S.step = std::clamp((int)mod->getSettingValue<int64_t>("decision-step"), 1, 8);
     S.variants = std::clamp((int)mod->getSettingValue<int64_t>("variants"), 0, 10);
     S.sliceMs = std::clamp(mod->getSettingValue<double>("solve-speed"), 5.0, 500.0);
+    S.showStatus = mod->getSettingValue<bool>("show-status");
+    S.hitboxScale = std::clamp((int)mod->getSettingValue<int64_t>("hitbox-size"), 10, 100);
+    S.slowSpeed = std::clamp(mod->getSettingValue<double>("slowmo-speed"), 0.05, 1.0);
+    S.showHitboxes = mod->getSettingValue<bool>("show-hitboxes");
+    S.hitboxesOnDeath = mod->getSettingValue<bool>("hitboxes-on-death");
 }
 
 // ================================================================================== state
@@ -1056,6 +1069,273 @@ static void playFrame(PlayLayer* pl, float dt) {
     if (g_play.acc > 0.25) g_play.acc = 0.0;
 }
 
+// ================================================================================ assists
+// Everything here applies only while you are playing yourself (the bot is off or idle), so
+// Autopilot's solved runs never change.
+
+struct FlyState {
+    int mode = -1;      // which flying mode the target was taken in (-1: take a new target)
+    float target = 0.f; // the height to hold
+    float prevY = 0.f;
+    bool tapUp = false; // a tap was pressed last tick and has to be let go
+    float hop = 0.f;    // UFO: how high one tap lifts it (learned from the last tap)
+    float tapAt = 0.f;  // UFO: height (against gravity) where the last tap happened
+    float peak = 0.f;   // UFO: highest point since that tap
+};
+
+struct Assists {
+    bool straightHeld = false;
+    FlyState fly[2];
+    bool userHeld[2] = { false, false };
+    bool slowmo = false;
+    float appliedSpeed = 1.f;
+    bool frozen = false;
+    int pendingSteps = 0;
+    bool drewHitboxes = false;
+    CCLabelBMFont* status = nullptr;
+    CCDrawNode* boxes = nullptr;
+    std::string lastStatus;
+};
+
+static Assists A;
+
+static bool userPlaying() {
+    return g_mode == Mode::Idle;
+}
+
+static int flyMode(PlayerObject* p) {
+    if (p->m_isShip) return 1;
+    if (p->m_isDart) return 2;
+    if (p->m_isBird) return 3;
+    if (p->m_isSwing) return 4;
+    return 0;
+}
+
+static bool anyFlying(PlayLayer* pl) {
+    return flyMode(pl->m_player1) != 0 || (dualOn(pl) && flyMode(pl->m_player2) != 0);
+}
+
+// Straight fly: while the key is held, ship, wave, UFO and swing hold the height they were at
+// when you pressed it (or entered the mode). Runs at the start of every physics step.
+static void straightFlyStep(PlayLayer* pl) {
+    if (!A.straightHeld || !userPlaying()) return;
+    PlayerObject* ps[2] = { pl->m_player1, pl->m_player2 };
+    int count = dualOn(pl) ? 2 : 1;
+    for (int i = 0; i < count; ++i) {
+        auto p = ps[i];
+        auto& f = A.fly[i];
+        int m = flyMode(p);
+        float y = p->getPositionY();
+        if (m == 0) {
+            if (f.mode > 0) setButton(p, A.userHeld[i]); // hand the button back outside flying modes
+            f.mode = 0;
+            continue;
+        }
+        if (m != f.mode) {
+            f.mode = m;
+            f.target = y;
+            f.prevY = y;
+            f.tapUp = false;
+        }
+        float dy = y - f.prevY;
+        f.prevY = y;
+        float g = p->m_isUpsideDown ? -1.f : 1.f; // clicking pushes against gravity
+        float errG = (f.target - y) * g;          // > 0: needs to move against gravity
+        float dyG = dy * g;
+        switch (m) {
+            case 1: // ship: hold when it would end up on the gravity side of the line
+                setButton(p, errG - dyG * 10.f > 0.f);
+                break;
+            case 2: // wave: tight zig-zag around the line
+                setButton(p, errG > 0.f);
+                break;
+            case 3: { // UFO: tap while falling, so each hop is centred on the line
+                float yG = y * g;
+                if (yG > f.peak) f.peak = yG;
+                else if (f.peak > f.tapAt) f.hop = f.peak - f.tapAt; // past the top of the last hop
+                if (f.tapUp) {
+                    setButton(p, false);
+                    f.tapUp = false;
+                    break;
+                }
+                if (dyG <= 0.f && errG - f.hop * 0.5f - dyG * 4.f > 0.f) {
+                    setButton(p, true);
+                    f.tapUp = true;
+                    f.tapAt = yG;
+                    f.peak = yG;
+                }
+                break;
+            }
+            case 4: { // swing: flip gravity toward the line
+                if (f.tapUp) {
+                    setButton(p, false);
+                    f.tapUp = false;
+                    break;
+                }
+                float ahead = (f.target - y) - dy * 12.f; // > 0: it will end up below the line
+                bool wantUpsideDown = ahead > 0.f;
+                if (std::abs(ahead) > 1.5f && wantUpsideDown != p->m_isUpsideDown) {
+                    setButton(p, true);
+                    f.tapUp = true;
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void setStraightFly(bool held) {
+    if (held == A.straightHeld) return;
+    A.straightHeld = held;
+    auto pl = PlayLayer::get();
+    for (int i = 0; i < 2; ++i) {
+        bool wasFlying = A.fly[i].mode > 0;
+        A.fly[i] = FlyState{};
+        if (!held && wasFlying && pl) setButton(i == 0 ? pl->m_player1 : pl->m_player2, A.userHeld[i]);
+    }
+}
+
+// Smaller hitboxes: when a hazard would kill you, check again with your hitbox shrunk around its
+// centre. If the smaller box doesn't touch the hazard, you live. Solid blocks are unchanged.
+static bool hitboxSaves(PlayLayer* pl, PlayerObject* player, GameObject* object) {
+    if (!userPlaying() || S.hitboxScale >= 100 || !player || !object) return false;
+    if (object == pl->m_anticheatSpike) return false;
+    if (object->m_objectType != GameObjectType::Hazard) return false;
+    CCRect full = player->getObjectRect();
+    float k = S.hitboxScale / 100.f;
+    float w = full.size.width * k, h = full.size.height * k;
+    CCRect small(full.getMidX() - w / 2.f, full.getMidY() - h / 2.f, w, h);
+    return !small.intersectsRect(object->getObjectRect());
+}
+
+static void applySpeed() {
+    float speed = A.slowmo ? (float)S.slowSpeed : 1.f;
+    A.appliedSpeed = speed;
+    CCDirector::sharedDirector()->getScheduler()->setTimeScale(speed);
+    auto fm = FMODAudioEngine::sharedEngine();
+    if (!fm || !fm->m_system) return;
+    FMOD::ChannelGroup* master = nullptr;
+    if (fm->m_system->getMasterChannelGroup(&master) == FMOD_OK && master) master->setPitch(speed);
+}
+
+static void setFrozen(bool frozen) {
+    A.frozen = frozen;
+    A.pendingSteps = 0;
+    auto fm = FMODAudioEngine::sharedEngine();
+    if (!fm || !fm->m_system) return;
+    FMOD::ChannelGroup* master = nullptr;
+    if (fm->m_system->getMasterChannelGroup(&master) == FMOD_OK && master) master->setPaused(frozen);
+}
+
+// Frame stepping: while frozen the level only moves when you press the step key.
+static void frozenFrame(PlayLayer* pl) {
+    while (A.pendingSteps > 0) {
+        --A.pendingSteps;
+        if (!stepTick(pl) || pl->m_playerDied) {
+            A.pendingSteps = 0;
+            break;
+        }
+    }
+}
+
+static void drawBox(CCDrawNode* node, CCRect const& r, ccColor4F color) {
+    CCPoint pts[4] = {
+        { r.getMinX(), r.getMinY() }, { r.getMaxX(), r.getMinY() },
+        { r.getMaxX(), r.getMaxY() }, { r.getMinX(), r.getMaxY() },
+    };
+    node->drawPolygon(pts, 4, { 0.f, 0.f, 0.f, 0.f }, 0.5f, color);
+}
+
+static void drawHitboxes(PlayLayer* pl) {
+    bool want = S.showHitboxes || (S.hitboxesOnDeath && pl->m_playerDied);
+    if (!want) {
+        if (A.drewHitboxes) {
+            pl->m_isDebugDrawEnabled = false;
+            if (pl->m_debugDrawNode) pl->m_debugDrawNode->clear();
+            if (A.boxes) A.boxes->clear();
+            A.drewHitboxes = false;
+        }
+        return;
+    }
+    A.drewHitboxes = true;
+    pl->m_isDebugDrawEnabled = true;
+    if (pl->m_debugDrawNode) {
+        pl->m_debugDrawNode->setVisible(true);
+        pl->updateDebugDraw();
+    }
+    if (!A.boxes) return;
+    A.boxes->clear();
+    if (S.hitboxScale >= 100) return;
+    float k = S.hitboxScale / 100.f;
+    PlayerObject* ps[2] = { pl->m_player1, pl->m_player2 };
+    int count = dualOn(pl) ? 2 : 1;
+    for (int i = 0; i < count; ++i) {
+        CCRect full = ps[i]->getObjectRect();
+        float w = full.size.width * k, h = full.size.height * k;
+        drawBox(A.boxes, CCRect(full.getMidX() - w / 2.f, full.getMidY() - h / 2.f, w, h), { 0.2f, 1.f, 0.3f, 1.f });
+    }
+}
+
+static void updateStatus() {
+    if (!A.status) return;
+    A.status->setVisible(S.showStatus);
+    if (!S.showStatus) return;
+    std::string t = "F7 menu  |  ";
+    switch (g_mode) {
+        case Mode::Solving: t += "Autopilot solving"; break;
+        case Mode::Playing: t += "Autopilot playing"; break;
+        case Mode::Idle: t += !g_active ? "Autopilot off" : g_gaveUp ? "Autopilot gave up" : "Autopilot waiting"; break;
+    }
+    if (S.hitboxScale < 100) t += fmt::format("  |  Hitbox {}%", S.hitboxScale);
+    if (A.slowmo) t += fmt::format("  |  Speed {:.2f}x", S.slowSpeed);
+    if (A.straightHeld) t += "  |  Straight fly";
+    if (A.frozen) t += "  |  FROZEN (step key moves 1 tick)";
+    if (t != A.lastStatus) {
+        A.lastStatus = t;
+        A.status->setString(t.c_str());
+    }
+}
+
+// After every frame of a level, except during a solve.
+static void afterFrame(PlayLayer* pl) {
+    if (A.slowmo && A.appliedSpeed != (float)S.slowSpeed) applySpeed();
+    drawHitboxes(pl);
+    updateStatus();
+}
+
+static void setupAssists(PlayLayer* pl) {
+    if (A.frozen) setFrozen(false);
+    A.fly[0] = A.fly[1] = FlyState{};
+    A.userHeld[0] = A.userHeld[1] = false;
+    A.drewHitboxes = false;
+    A.lastStatus.clear();
+    A.status = CCLabelBMFont::create("", "bigFont.fnt");
+    if (A.status) {
+        auto ws = CCDirector::sharedDirector()->getWinSize();
+        A.status->setAnchorPoint({ 0.f, 1.f });
+        A.status->setScale(0.3f);
+        A.status->setOpacity(170);
+        A.status->setPosition({ 5.f, ws.height - 3.f });
+        pl->addChild(A.status, 1000);
+    }
+    A.boxes = CCDrawNode::create();
+    if (A.boxes && pl->m_objectLayer) pl->m_objectLayer->addChild(A.boxes, 1000);
+    updateStatus();
+}
+
+static void leaveAssists() {
+    if (A.frozen) setFrozen(false);
+    A.status = nullptr;
+    A.boxes = nullptr;
+}
+
+static void openMenu() {
+    auto pl = PlayLayer::get();
+    if (pl && !pl->m_isPaused && g_mode != Mode::Solving) pl->pauseGame(false);
+    openSettingsPopup(Mod::get());
+}
+
+
 // ============================================================================== top level
 
 static bool botAllowed(PlayLayer* pl) {
@@ -1066,6 +1346,7 @@ static bool blocksUserInput(GJBaseGameLayer* gl) {
     auto pl = PlayLayer::get();
     if (!pl || static_cast<GJBaseGameLayer*>(pl) != gl) return false;
     if (g_mode == Mode::Solving) return true;
+    if (g_mode == Mode::Idle && A.straightHeld && anyFlying(pl)) return true;
     return g_active && S.blockClicks && g_mode == Mode::Playing;
 }
 
@@ -1087,10 +1368,12 @@ static void onLevelLoaded(PlayLayer* pl) {
     g_gaveUp = false;
     g_key = levelKey(pl);
     g_haveRun = S.saveRuns && loadRun();
+    setupAssists(pl);
     log::info("level {} loaded, bot is {}, {}", g_key, g_active ? "on" : "off", g_haveRun ? "saved run found" : "no saved run");
 }
 
 static void onLevelExit() {
+    leaveAssists();
     if (g_mode == Mode::Solving) endSolveUI();
     g_solver.reset();
     g_mode = Mode::Idle;
@@ -1118,6 +1401,7 @@ static void toggle() {
         )->show();
     }
 }
+
 
 } // namespace ap
 
@@ -1155,6 +1439,7 @@ class $modify(APPlayLayer, PlayLayer) {
             if (!anticheat) ap::g_died = true;
             return;
         }
+        if (ap::hitboxSaves(this, player, object)) return;
         if (ap::g_mode == ap::Mode::Playing && ap::g_active && !anticheat && !m_playerDied) {
             bool thrown = ap::g_play.throwAt >= 0 && ap::g_play.t >= ap::g_play.throwAt;
             if (!thrown) ap::playbackDied(this);
@@ -1198,6 +1483,7 @@ class $modify(APGameLayer, GJBaseGameLayer) {
             GJBaseGameLayer::update(dt);
             return;
         }
+        ap::loadSettings();
         if (ap::g_mode == ap::Mode::Solving && ap::g_solver) {
             ap::solveFrame(pl);
             return;
@@ -1205,21 +1491,38 @@ class $modify(APGameLayer, GJBaseGameLayer) {
         if (ap::g_mode == ap::Mode::Playing && ap::g_active && !ap::g_run.lines.empty() && m_started &&
             !m_playerDied && !m_levelEndAnimationStarted) {
             ap::playFrame(pl, dt);
+            ap::afterFrame(pl);
             return;
         }
         if (ap::g_mode == ap::Mode::Idle && ap::g_active && m_started && !m_playerDied && ap::botAllowed(pl)) {
             ap::startBot(pl);
             if (ap::g_mode != ap::Mode::Idle) return;
         }
+        if (ap::g_mode == ap::Mode::Idle && ap::A.frozen) {
+            ap::frozenFrame(pl);
+            ap::afterFrame(pl);
+            return;
+        }
         GJBaseGameLayer::update(dt);
+        ap::afterFrame(pl);
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         ++ap::g_stepCalls;
+        if (!isHalfTick) {
+            auto pl = PlayLayer::get();
+            if (pl && static_cast<GJBaseGameLayer*>(pl) == this) ap::straightFlyStep(pl);
+        }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
+        if (button == 1) {
+            auto pl = PlayLayer::get();
+            bool split = pl && ap::twoPlayer(pl);
+            if (!split || isPlayer1) ap::A.userHeld[0] = down;
+            if (!split || !isPlayer1) ap::A.userHeld[1] = down;
+        }
         if (ap::blocksUserInput(this)) return;
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
@@ -1265,8 +1568,49 @@ $on_mod(Loaded) {
     ap::g_active = ap::S.startOn;
 }
 
+class $modify(APPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+        auto sprite = CCSprite::createWithSpriteFrameName("GJ_optionsBtn_001.png");
+        if (!sprite) return;
+        sprite->setScale(0.6f);
+        auto button = CCMenuItemExt::createSpriteExtra(sprite, [](CCMenuItemSpriteExtra*) {
+            openSettingsPopup(Mod::get());
+        });
+        button->setID("autopilot-settings-button");
+        if (auto menu = typeinfo_cast<CCMenu*>(this->getChildByID("right-button-menu"))) {
+            menu->addChild(button);
+            menu->updateLayout();
+        }
+        else {
+            auto ws = CCDirector::sharedDirector()->getWinSize();
+            auto own = CCMenu::create();
+            own->addChild(button);
+            own->setPosition({ ws.width - 30.f, 30.f });
+            this->addChild(own, 10);
+        }
+    }
+};
+
 $on_game(Loaded) {
     listenForKeybindSettingPresses("toggle-key", [](Keybind const& keybind, bool down, bool repeat, double timestamp) {
         if (down && !repeat) ap::toggle();
+    });
+    listenForKeybindSettingPresses("menu-key", [](Keybind const& keybind, bool down, bool repeat, double timestamp) {
+        if (down && !repeat) ap::openMenu();
+    });
+    listenForKeybindSettingPresses("straight-fly-key", [](Keybind const& keybind, bool down, bool repeat, double timestamp) {
+        if (!repeat) ap::setStraightFly(down);
+    });
+    listenForKeybindSettingPresses("slowmo-key", [](Keybind const& keybind, bool down, bool repeat, double timestamp) {
+        if (!down || repeat) return;
+        ap::A.slowmo = !ap::A.slowmo;
+        ap::applySpeed();
+    });
+    listenForKeybindSettingPresses("freeze-key", [](Keybind const& keybind, bool down, bool repeat, double timestamp) {
+        if (down && !repeat && PlayLayer::get()) ap::setFrozen(!ap::A.frozen);
+    });
+    listenForKeybindSettingPresses("step-key", [](Keybind const& keybind, bool down, bool repeat, double timestamp) {
+        if (down && ap::A.frozen) ++ap::A.pendingSteps;
     });
 }
