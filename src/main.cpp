@@ -26,6 +26,7 @@
 #include <Geode/ui/Notification.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -67,6 +68,8 @@ struct Settings {
     double slowSpeed = 0.5;
     bool showHitboxes = false;
     bool hitboxesOnDeath = false;
+    bool waveSpam = true;
+    int waveSpamCps = 25;
 };
 
 static Settings S;
@@ -90,6 +93,8 @@ static void loadSettings() {
     S.slowSpeed = std::clamp(mod->getSettingValue<double>("slowmo-speed"), 0.05, 1.0);
     S.showHitboxes = mod->getSettingValue<bool>("show-hitboxes");
     S.hitboxesOnDeath = mod->getSettingValue<bool>("hitboxes-on-death");
+    S.waveSpam = mod->getSettingValue<bool>("wave-spam-assist");
+    S.waveSpamCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-spam-cps"), 6, 60);
 }
 
 // ================================================================================== state
@@ -1095,6 +1100,14 @@ struct Assists {
     CCLabelBMFont* status = nullptr;
     CCDrawNode* boxes = nullptr;
     std::string lastStatus;
+    // wave spam assist
+    int tick = 1000;              // counts physics steps while you play
+    std::array<bool, 128> held{}; // your own button, per tick
+    std::deque<int> presses;      // ticks of your recent presses
+    bool spamActive = false;
+    int spamPhase = 0;
+    int spamHold = 0;
+    float spamCarry = 0.f;
 };
 
 static Assists A;
@@ -1182,6 +1195,61 @@ static void straightFlyStep(PlayLayer* pl) {
             }
         }
     }
+}
+
+// Wave spam assist: while you spam in wave, it measures how much of the time you hold (that sets
+// the direction the wave drifts) and plays the same hold-to-release ratio back as an even,
+// faster zig-zag. Same overall path as yours, smaller and steadier zig-zags.
+static void stopWaveSpam(PlayLayer* pl) {
+    if (!A.spamActive) return;
+    A.spamActive = false;
+    setButton(pl->m_player1, A.userHeld[0]);
+    if (dualOn(pl)) setButton(pl->m_player2, A.userHeld[1]);
+}
+
+static void notePress() {
+    A.presses.push_back(A.tick);
+    while (A.presses.size() > 12) A.presses.pop_front();
+}
+
+static void waveSpamStep(PlayLayer* pl) {
+    ++A.tick;
+    A.held[A.tick % A.held.size()] = A.userHeld[0];
+    while (!A.presses.empty() && A.tick - A.presses.front() > 84) A.presses.pop_front();
+    bool usable = S.waveSpam && userPlaying() && !A.straightHeld && !twoPlayer(pl) && pl->m_player1->m_isDart;
+    if (!usable) {
+        stopWaveSpam(pl);
+        return;
+    }
+    if (!A.spamActive) {
+        if (A.presses.size() < 3) return; // 3 presses within 0.35 s counts as spamming
+        A.spamActive = true;
+        A.spamPhase = 0;
+        A.spamCarry = 0.f;
+    }
+    else if (A.presses.empty()) {
+        stopWaveSpam(pl); // no press for 0.35 s: you're holding or letting go on purpose
+        return;
+    }
+    // how much of the time you were holding, over about two of your clicks
+    int window = 40;
+    if (A.presses.size() >= 2) {
+        int gap = (A.presses.back() - A.presses.front()) / (int)(A.presses.size() - 1);
+        window = std::clamp(gap * 2, 16, 72);
+    }
+    int heldTicks = 0;
+    for (int k = 0; k < window; ++k) heldTicks += A.held[(A.tick - k) % A.held.size()] ? 1 : 0;
+    float duty = (float)heldTicks / (float)window;
+    int period = std::clamp((int)std::lround(240.0 / S.waveSpamCps), 2, 40);
+    if (A.spamPhase == 0) {
+        float want = duty * period + A.spamCarry;
+        A.spamHold = (int)std::floor(want);
+        A.spamCarry = want - (float)A.spamHold;
+    }
+    bool hold = A.spamPhase < A.spamHold;
+    A.spamPhase = (A.spamPhase + 1) % period;
+    setButton(pl->m_player1, hold);
+    if (dualOn(pl)) setButton(pl->m_player2, hold);
 }
 
 static void setStraightFly(bool held) {
@@ -1289,6 +1357,7 @@ static void updateStatus() {
     if (S.hitboxScale < 100) t += fmt::format("  |  Hitbox {}%", S.hitboxScale);
     if (A.slowmo) t += fmt::format("  |  Speed {:.2f}x", S.slowSpeed);
     if (A.straightHeld) t += "  |  Straight fly";
+    if (A.spamActive) t += "  |  Wave assist";
     if (A.frozen) t += "  |  FROZEN (step key moves 1 tick)";
     if (t != A.lastStatus) {
         A.lastStatus = t;
@@ -1307,6 +1376,8 @@ static void setupAssists(PlayLayer* pl) {
     if (A.frozen) setFrozen(false);
     A.fly[0] = A.fly[1] = FlyState{};
     A.userHeld[0] = A.userHeld[1] = false;
+    A.presses.clear();
+    A.spamActive = false;
     A.drewHitboxes = false;
     A.lastStatus.clear();
     A.status = CCLabelBMFont::create("", "bigFont.fnt");
@@ -1347,6 +1418,7 @@ static bool blocksUserInput(GJBaseGameLayer* gl) {
     if (!pl || static_cast<GJBaseGameLayer*>(pl) != gl) return false;
     if (g_mode == Mode::Solving) return true;
     if (g_mode == Mode::Idle && A.straightHeld && anyFlying(pl)) return true;
+    if (g_mode == Mode::Idle && A.spamActive) return true;
     return g_active && S.blockClicks && g_mode == Mode::Playing;
 }
 
@@ -1511,7 +1583,10 @@ class $modify(APGameLayer, GJBaseGameLayer) {
         ++ap::g_stepCalls;
         if (!isHalfTick) {
             auto pl = PlayLayer::get();
-            if (pl && static_cast<GJBaseGameLayer*>(pl) == this) ap::straightFlyStep(pl);
+            if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
+                ap::straightFlyStep(pl);
+                ap::waveSpamStep(pl);
+            }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
@@ -1520,6 +1595,7 @@ class $modify(APGameLayer, GJBaseGameLayer) {
         if (button == 1) {
             auto pl = PlayLayer::get();
             bool split = pl && ap::twoPlayer(pl);
+            if ((!split || isPlayer1) && down && !ap::A.userHeld[0]) ap::notePress();
             if (!split || isPlayer1) ap::A.userHeld[0] = down;
             if (!split || !isPlayer1) ap::A.userHeld[1] = down;
         }
