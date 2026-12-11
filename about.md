@@ -1,10 +1,10 @@
 # Autopilot
 
-Plays classic (non-platformer) levels by itself. No replay or macro needed.
+Assists for hard levels, plus a bot that can play classic levels by itself.
 
-- The first time you open a level, it solves it with the real game engine behind a black screen, then plays it.
-- Solved runs are remembered, so next time it plays straight away.
-- **F8** turns it on or off at any time (change the key in the settings).
-- Clicks are moved a little and held for different lengths, only where that's safe.
-- Optional fake grind: throws a few attempts on purpose before winning.
+- **F7** opens the settings (also a button on the pause screen).
+- **Q** (hold): straight fly for ship, wave, UFO and swing.
+- **E**: slow motion. **F**: freeze, then **G** to step one tick.
+- Smaller hitboxes against hazards, and hitbox display.
+- **F8**: Autopilot. It solves the level with the real game engine, then plays it with human-looking timing.
 - No safe mode: completions count like normal ones.
