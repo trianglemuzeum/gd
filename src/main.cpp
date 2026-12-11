@@ -1204,8 +1204,8 @@ static bool hitboxSaves(PlayLayer* pl, PlayerObject* player, GameObject* object)
     CCRect full = player->getObjectRect();
     float k = S.hitboxScale / 100.f;
     float w = full.size.width * k, h = full.size.height * k;
-    CCRect small(full.getMidX() - w / 2.f, full.getMidY() - h / 2.f, w, h);
-    return !small.intersectsRect(object->getObjectRect());
+    CCRect shrunk(full.getMidX() - w / 2.f, full.getMidY() - h / 2.f, w, h);
+    return !shrunk.intersectsRect(object->getObjectRect());
 }
 
 static void applySpeed() {
