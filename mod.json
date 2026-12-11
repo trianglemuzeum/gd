@@ -5,9 +5,9 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v1.0.0",
+	"version": "v2.0.0",
 	"developer": "You",
-	"description": "Plays classic levels by itself with human-looking timing.",
+	"description": "Solves a classic level with the real game engine, then plays it with human-looking timing.",
 	"settings": {
 		"start-on": {
 			"type": "bool",
@@ -25,7 +25,7 @@
 		"show-popup": {
 			"type": "bool",
 			"name": "Show on/off popup",
-			"description": "Shows a small popup when you press the toggle key. Turn this off before anyone is watching.",
+			"description": "Shows small popups (on/off, solved, problems). Turn this off before anyone is watching.",
 			"default": true
 		},
 		"block-clicks": {
@@ -37,13 +37,13 @@
 		"human-timing": {
 			"type": "bool",
 			"name": "Human timing",
-			"description": "Spreads clicks around inside the safe window and varies how long each click is held, instead of always clicking on the last possible tick.",
+			"description": "Makes copies of the solved run with clicks moved a little earlier and held a little longer, keeping only changes that end up in exactly the same spot. Each attempt uses one of these copies.",
 			"default": true
 		},
 		"timing-spread": {
 			"type": "int",
 			"name": "Timing spread (ticks)",
-			"description": "How far a click may move away from the last safe moment. The game runs 240 ticks per second, so 12 is about 50 ms.",
+			"description": "How many ticks a click may move earlier than the solver needed. The game runs 240 ticks per second, so 12 is about 50 ms.",
 			"default": 12,
 			"min": 0,
 			"max": 30
@@ -51,7 +51,7 @@
 		"min-hold": {
 			"type": "int",
 			"name": "Shortest click (ticks)",
-			"description": "Shortest press or release the bot uses when it has a choice. Real clicks are rarely shorter than about 8 ticks.",
+			"description": "Clicks shorter than this get held longer when it is safe. Real clicks are rarely shorter than about 8 ticks.",
 			"default": 8,
 			"min": 1,
 			"max": 24
@@ -59,48 +59,48 @@
 		"hold-variation": {
 			"type": "int",
 			"name": "Click length variation (ticks)",
-			"description": "Random extra length added to clicks when it's safe to hold longer.",
+			"description": "Random extra length added to clicks when it is safe.",
 			"default": 12,
 			"min": 0,
 			"max": 30
 		},
-		"learn": {
-			"type": "bool",
-			"name": "Learn from deaths",
-			"description": "Remembers where it died while you're in the level and steers around that spot on the next attempt.",
-			"default": true
+		"variants": {
+			"type": "int",
+			"name": "Human-timing copies",
+			"description": "How many differently-timed copies of the run to make. More copies means attempts look less alike, but the solve takes longer.",
+			"default": 3,
+			"min": 0,
+			"max": 8
 		},
 		"fake-grind": {
 			"type": "int",
 			"name": "Fake grind attempts",
-			"description": "Throws this many attempts on purpose at random spots, getting further each time, before going for the win. 0 turns it off. Only in normal mode.",
+			"description": "Throws this many attempts on purpose, getting further each time, before going for the win. 0 turns it off.",
 			"default": 0,
 			"min": 0,
 			"max": 40
 		},
-		"look-ahead": {
-			"type": "int",
-			"name": "Look-ahead (ticks)",
-			"description": "How far ahead the bot plans. Higher handles harder parts but uses more CPU. 180 is three quarters of a second.",
-			"default": 180,
-			"min": 60,
-			"max": 360
-		},
 		"decision-step": {
 			"type": "int",
-			"name": "Decision step (ticks)",
-			"description": "How often the planner can change its mind. Lower is more precise but slower.",
-			"default": 3,
-			"min": 2,
-			"max": 8
+			"name": "Solver step (ticks)",
+			"description": "How often the solver may change the input while searching. 1 is the most precise and the slowest. If a level can't be solved, it retries with 1 by itself.",
+			"default": 2,
+			"min": 1,
+			"max": 4
 		},
-		"time-budget": {
+		"solve-speed": {
 			"type": "float",
-			"name": "Planning time budget (ms)",
-			"description": "The most time one plan may take. Lower this if the game stutters.",
-			"default": 4.0,
-			"min": 1.0,
-			"max": 12.0
+			"name": "Solve time per frame (ms)",
+			"description": "How long the solver works each frame. Higher solves faster but the progress screen updates less often.",
+			"default": 60.0,
+			"min": 10.0,
+			"max": 300.0
+		},
+		"save-runs": {
+			"type": "bool",
+			"name": "Remember solved levels",
+			"description": "Saves each solved run, so the level doesn't have to be solved again next time. A changed level is solved again automatically.",
+			"default": true
 		}
 	}
 }
