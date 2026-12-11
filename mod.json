@@ -5,9 +5,9 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.2.0",
+	"version": "v2.3.0",
 	"developer": "You",
-	"description": "Autopilot plus assists: straight fly, wave spam assist, smaller hitboxes, slow motion, frame stepping and hitbox display.",
+	"description": "Autopilot plus assists: straight fly, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping and hitbox display.",
 	"settings": {
 		"menu-key": {
 			"type": "keybind",
@@ -42,6 +42,20 @@
 			"default": 25,
 			"min": 6,
 			"max": 60
+		},
+		"ship-spam-assist": {
+			"type": "bool",
+			"name": "Ship spam assist (light)",
+			"description": "When you spam in ship, uneven clicks are smoothed a little: the ship gets half your click right now and half your recent average, so it bobs less but still reacts to you straight away. Only while you're spamming.",
+			"default": true
+		},
+		"click-leniency": {
+			"type": "int",
+			"name": "Click leniency (ticks)",
+			"description": "A click up to this many ticks too early still counts: if you let go just before an orb or a landing, the click is used when you get there. 240 ticks = 1 second, so 6 is 25 ms. 0 turns it off.",
+			"default": 6,
+			"min": 0,
+			"max": 12
 		},
 		"hitbox-size": {
 			"type": "int",
