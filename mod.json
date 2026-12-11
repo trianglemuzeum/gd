@@ -5,9 +5,9 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.1.0",
+	"version": "v2.2.0",
 	"developer": "You",
-	"description": "Autopilot plus assists: straight fly, smaller hitboxes, slow motion, frame stepping and hitbox display.",
+	"description": "Autopilot plus assists: straight fly, wave spam assist, smaller hitboxes, slow motion, frame stepping and hitbox display.",
 	"settings": {
 		"menu-key": {
 			"type": "keybind",
@@ -28,6 +28,20 @@
 			"description": "While you hold this, ship, wave, UFO and swing stay at the height they were at when you pressed it. Your own clicks are ignored while it's flying for you.",
 			"default": "Q",
 			"category": "gameplay"
+		},
+		"wave-spam-assist": {
+			"type": "bool",
+			"name": "Wave spam assist",
+			"description": "When you spam in wave, the zig-zag is evened out and sped up: the wave still drifts the way you steer it, but straighter. Turns itself off as soon as you stop spamming.",
+			"default": true
+		},
+		"wave-spam-cps": {
+			"type": "int",
+			"name": "Wave spam speed (clicks per second)",
+			"description": "How fast the evened-out zig-zag goes. Higher is straighter. Most people spam at about 8 to 14.",
+			"default": 25,
+			"min": 6,
+			"max": 60
 		},
 		"hitbox-size": {
 			"type": "int",
