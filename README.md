@@ -1,9 +1,37 @@
-# Autopilot 2 (Geometry Dash 2.2091, Geode 6)
+# Autopilot 2.1 (Geometry Dash 2.2091, Geode 6)
 
-A Geode mod that plays classic (non-platformer) levels by itself. You don't need to record a
-replay or macro first. The bot makes its own run.
+A Geode mod with assists that make hard parts easier, plus an Autopilot that can play classic
+levels by itself.
 
-## How it works
+## Assists
+
+Press **F7** in a level (or use the gear button on the pause screen) to open the settings.
+
+| Key | Assist |
+|---|---|
+| **Q** (hold) | **Straight fly.** Ship, wave, UFO and swing hold the height they were at when you pressed it. The UFO bobs a little, because every tap is a full hop. |
+| **E** | **Slow motion** on/off. The music slows down with it. Speed is in the settings. |
+| **F** | **Freeze** the level. Then **G** moves it one tick (1/240 s) at a time. |
+| **F8** | **Autopilot** on/off. |
+
+In the settings:
+
+- **Hitbox size:** shrinks your hitbox against spikes, saws and other hazards (100% is
+  normal). Blocks are unchanged.
+- **Show hitboxes,** always or only after you die. With a smaller hitbox your real one is
+  drawn in green.
+- **Status line:** a small line in the top-left of a level showing what's on. Turn it off before
+  recording.
+
+The assists work in normal mode too, so completions made with them count like any other.
+They only apply when you play yourself, never to Autopilot.
+
+If you open a level and don't see the status line in the top-left corner, the mod isn't
+loading. Check that Geode is version 6.1 or newer.
+
+## Autopilot
+
+### How it works
 
 1. **Solve.** The first time the bot plays a level, the screen goes black and the sound goes
    off while it solves. It runs the level with the game's own engine, one tick at a time, and
@@ -20,23 +48,23 @@ replay or macro first. The bot makes its own run.
 Solved runs are saved, so the next time you open the level it plays straight away. If the
 level gets updated, it's solved again automatically.
 
-## Install
+### Install
 
 1. In Steam, right-click Geometry Dash, then choose **Manage** → **Browse local files**.
 2. Put `you.autopilot.geode` in `geode/mods`, replacing the old one.
 3. Restart the game.
 
-## Use
+### Use
 
-- Open a classic level. The bot solves it, then plays.
-- Press **F8** to turn it on or off at any time. Turning it off during a solve cancels the
+- Press **F8** in a classic level. The bot solves it, then plays. Press **F8** again to turn it
+  off at any time. Turning it off during a solve cancels the
   solve. Turning it on starts a new attempt.
 - While it's solving, you can switch to another window and the game keeps working.
 - Settings are under Geode → Autopilot → the gear icon.
 
 | Setting | What it does |
 |---|---|
-| Start on | Bot is on as soon as the game starts |
+| Autopilot on when the game starts | Off by default; turn on to have it play by itself straight away |
 | Toggle key | Defaults to F8 |
 | Show popups | On/off, solved and problem popups. **Turn this off before anyone is watching.** |
 | Ignore my clicks while on | Your clicks do nothing while the bot plays |
