@@ -70,6 +70,8 @@ struct Settings {
     bool hitboxesOnDeath = false;
     bool waveSpam = true;
     int waveSpamCps = 25;
+    bool shipSpam = true;
+    int leniency = 6;
 };
 
 static Settings S;
@@ -95,6 +97,8 @@ static void loadSettings() {
     S.hitboxesOnDeath = mod->getSettingValue<bool>("hitboxes-on-death");
     S.waveSpam = mod->getSettingValue<bool>("wave-spam-assist");
     S.waveSpamCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-spam-cps"), 6, 60);
+    S.shipSpam = mod->getSettingValue<bool>("ship-spam-assist");
+    S.leniency = std::clamp((int)mod->getSettingValue<int64_t>("click-leniency"), 0, 12);
 }
 
 // ================================================================================== state
@@ -1105,9 +1109,18 @@ struct Assists {
     std::array<bool, 128> held{}; // your own button, per tick
     std::deque<int> presses;      // ticks of your recent presses
     bool spamActive = false;
+    int spamMode = 0; // which mode the spam assist is running in (2 = wave)
+    bool shipAssist = false;
+    float shipCarry = 0.f;
     int spamPhase = 0;
     int spamHold = 0;
     float spamCarry = 0.f;
+    // click leniency, per player
+    int pressTick[2] = { 0, 0 };
+    int releaseTick[2] = { 0, 0 };
+    bool pressUsed[2] = { true, true };
+    bool wasGround[2] = { true, true };
+    int letGoAt[2] = { 0, 0 };
 };
 
 static Assists A;
@@ -1216,14 +1229,18 @@ static void waveSpamStep(PlayLayer* pl) {
     ++A.tick;
     A.held[A.tick % A.held.size()] = A.userHeld[0];
     while (!A.presses.empty() && A.tick - A.presses.front() > 84) A.presses.pop_front();
-    bool usable = S.waveSpam && userPlaying() && !A.straightHeld && !twoPlayer(pl) && pl->m_player1->m_isDart;
-    if (!usable) {
+    auto p1 = pl->m_player1;
+    int mode = p1->m_isDart ? 2 : 0;
+    bool enabled = mode == 2 && S.waveSpam;
+    bool usable = enabled && userPlaying() && !A.straightHeld && !twoPlayer(pl);
+    if (!usable || (A.spamActive && mode != A.spamMode)) {
         stopWaveSpam(pl);
-        return;
+        if (!usable) return;
     }
     if (!A.spamActive) {
         if (A.presses.size() < 3) return; // 3 presses within 0.35 s counts as spamming
         A.spamActive = true;
+        A.spamMode = mode;
         A.spamPhase = 0;
         A.spamCarry = 0.f;
     }
@@ -1250,6 +1267,91 @@ static void waveSpamStep(PlayLayer* pl) {
     A.spamPhase = (A.spamPhase + 1) % period;
     setButton(pl->m_player1, hold);
     if (dualOn(pl)) setButton(pl->m_player2, hold);
+}
+
+// Ship spam assist (light): while you spam in ship, what the ship gets is half your button right
+// now and half your average over your last click, played with fine timing. It still reacts to you
+// straight away, but uneven clicks bump it around less.
+static void shipSpamStep(PlayLayer* pl) {
+    bool on = S.shipSpam && userPlaying() && !A.straightHeld && !twoPlayer(pl) &&
+        pl->m_player1->m_isShip && A.presses.size() >= 3;
+    if (!on) {
+        if (A.shipAssist) {
+            setButton(pl->m_player1, A.userHeld[0]);
+            if (dualOn(pl)) setButton(pl->m_player2, A.userHeld[1]);
+        }
+        A.shipAssist = false;
+        return;
+    }
+    if (!A.shipAssist) A.shipCarry = 0.f;
+    A.shipAssist = true;
+    int window = 24;
+    if (A.presses.size() >= 2) {
+        window = std::clamp((A.presses.back() - A.presses.front()) / (int)(A.presses.size() - 1), 8, 40);
+    }
+    int heldTicks = 0;
+    for (int k = 0; k < window; ++k) heldTicks += A.held[(A.tick - k) % A.held.size()] ? 1 : 0;
+    float duty = 0.5f * ((float)heldTicks / (float)window) + 0.5f * (A.userHeld[0] ? 1.f : 0.f);
+    A.shipCarry += duty;
+    bool hold = A.shipCarry >= 0.5f;
+    if (hold) A.shipCarry -= 1.f;
+    setButton(pl->m_player1, hold);
+    if (dualOn(pl)) setButton(pl->m_player2, hold);
+}
+
+// Click leniency: a click up to a few ticks too early still counts. If you clicked in the air and
+// then touch an orb you haven't used, or land (cube, ball, robot, spider), the click is played
+// again right then. Clicks that already did something are left alone.
+static bool lenientMode(PlayerObject* p) {
+    return !(p->m_isShip || p->m_isDart || p->m_isSwing);
+}
+
+static bool landingMode(PlayerObject* p) {
+    return lenientMode(p) && !p->m_isBird;
+}
+
+static void noteLenientPress(PlayLayer* pl, int i) {
+    auto p = i == 0 ? pl->m_player1 : pl->m_player2;
+    A.pressTick[i] = A.tick;
+    A.pressUsed[i] = p->m_isOnGround || !lenientMode(p);
+}
+
+static bool touchingFreshOrb(PlayerObject* p, int i) {
+    if (!p->m_touchingRings) return false;
+    for (auto obj : CCArrayExt<CCObject*>(p->m_touchingRings)) {
+        auto ring = typeinfo_cast<RingObject*>(obj);
+        if (ring && !(i == 0 ? ring->m_activatedByPlayer1 : ring->m_activatedByPlayer2)) return true;
+    }
+    return false;
+}
+
+static void leniencyStep(PlayLayer* pl) {
+    if (!userPlaying() || twoPlayer(pl) || A.straightHeld) return;
+    PlayerObject* ps[2] = { pl->m_player1, pl->m_player2 };
+    int count = dualOn(pl) ? 2 : 1;
+    for (int i = 0; i < count; ++i) {
+        auto p = ps[i];
+        if (A.letGoAt[i] && A.tick >= A.letGoAt[i]) {
+            A.letGoAt[i] = 0;
+            if (!A.userHeld[i]) setButton(p, false);
+        }
+        bool ground = p->m_isOnGround;
+        bool landed = ground && !A.wasGround[i];
+        A.wasGround[i] = ground;
+        if (A.pressUsed[i]) continue;
+        bool expired = A.userHeld[i] ? A.tick - A.pressTick[i] > 120 : A.tick - A.releaseTick[i] > S.leniency;
+        if (S.leniency <= 0 || expired || !lenientMode(p) || p->m_ringJumpedSincePress) {
+            A.pressUsed[i] = true;
+            continue;
+        }
+        bool orb = touchingFreshOrb(p, i);
+        bool land = landed && landingMode(p) && !A.userHeld[i];
+        if (!orb && !land) continue;
+        if (isHolding(p)) p->releaseButton(PlayerButton::Jump);
+        p->pushButton(PlayerButton::Jump);
+        if (!A.userHeld[i]) A.letGoAt[i] = A.tick + 2;
+        A.pressUsed[i] = true;
+    }
 }
 
 static void setStraightFly(bool held) {
@@ -1358,6 +1460,7 @@ static void updateStatus() {
     if (A.slowmo) t += fmt::format("  |  Speed {:.2f}x", S.slowSpeed);
     if (A.straightHeld) t += "  |  Straight fly";
     if (A.spamActive) t += "  |  Wave assist";
+    if (A.shipAssist) t += "  |  Ship assist";
     if (A.frozen) t += "  |  FROZEN (step key moves 1 tick)";
     if (t != A.lastStatus) {
         A.lastStatus = t;
@@ -1378,6 +1481,8 @@ static void setupAssists(PlayLayer* pl) {
     A.userHeld[0] = A.userHeld[1] = false;
     A.presses.clear();
     A.spamActive = false;
+    A.pressUsed[0] = A.pressUsed[1] = true;
+    A.letGoAt[0] = A.letGoAt[1] = 0;
     A.drewHitboxes = false;
     A.lastStatus.clear();
     A.status = CCLabelBMFont::create("", "bigFont.fnt");
@@ -1418,7 +1523,7 @@ static bool blocksUserInput(GJBaseGameLayer* gl) {
     if (!pl || static_cast<GJBaseGameLayer*>(pl) != gl) return false;
     if (g_mode == Mode::Solving) return true;
     if (g_mode == Mode::Idle && A.straightHeld && anyFlying(pl)) return true;
-    if (g_mode == Mode::Idle && A.spamActive) return true;
+    if (g_mode == Mode::Idle && (A.spamActive || A.shipAssist)) return true;
     return g_active && S.blockClicks && g_mode == Mode::Playing;
 }
 
@@ -1586,6 +1691,8 @@ class $modify(APGameLayer, GJBaseGameLayer) {
             if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
                 ap::straightFlyStep(pl);
                 ap::waveSpamStep(pl);
+                ap::shipSpamStep(pl);
+                ap::leniencyStep(pl);
             }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
@@ -1596,6 +1703,11 @@ class $modify(APGameLayer, GJBaseGameLayer) {
             auto pl = PlayLayer::get();
             bool split = pl && ap::twoPlayer(pl);
             if ((!split || isPlayer1) && down && !ap::A.userHeld[0]) ap::notePress();
+            if (pl && !split && down) {
+                if (!ap::A.userHeld[0]) ap::noteLenientPress(pl, 0);
+                if (!ap::A.userHeld[1]) ap::noteLenientPress(pl, 1);
+            }
+            if (pl && !split && !down) ap::A.releaseTick[0] = ap::A.releaseTick[1] = ap::A.tick;
             if (!split || isPlayer1) ap::A.userHeld[0] = down;
             if (!split || !isPlayer1) ap::A.userHeld[1] = down;
         }
