@@ -178,13 +178,20 @@ static void applyInput(PlayLayer* pl, uint8_t in) {
 
 // One physics step through the game's own update. Returns false when the game didn't step
 // (not started yet, or still counting down after an unpause).
+// One physics step. Right after a restart the game holds still for a couple of updates (its
+// resume timer), so that's cleared, and an update that still didn't step is tried again.
 static bool stepTick(PlayLayer* pl) {
-    int before = g_stepCalls;
-    pl->m_extraDelta = 0.0;
-    g_inStep = true;
-    pl->GJBaseGameLayer::update(kTick);
-    g_inStep = false;
-    return g_stepCalls != before;
+    for (int tries = 0; tries < 8; ++tries) {
+        int before = g_stepCalls;
+        pl->m_extraDelta = 0.0;
+        pl->m_resumeTimer = 0;
+        g_inStep = true;
+        pl->GJBaseGameLayer::update(kTick);
+        g_inStep = false;
+        if (g_stepCalls != before) return true;
+        if (pl->m_playerDied || pl->m_levelEndAnimationStarted || !pl->m_started) return false;
+    }
+    return false;
 }
 
 static float percentOf(PlayLayer* pl) {
@@ -264,7 +271,10 @@ struct Save {
     uint64_t seed = 0;
     std::map<int, bool> held1, held2;
     int tick = 0;
+    int gen = 0; // which restart it was made after
 };
+
+static int g_resetGen = 0; // counts the bot's restarts
 
 using SaveP = std::shared_ptr<Save>;
 
@@ -283,6 +293,7 @@ static SaveP makeSave(PlayLayer* pl, int tick) {
     s->held1 = pl->m_player1->m_holdingButtons;
     s->held2 = pl->m_player2->m_holdingButtons;
     s->tick = tick;
+    s->gen = g_resetGen;
     return s;
 }
 
@@ -309,6 +320,7 @@ static void normalizeAfterReset(PlayLayer* pl) {
 }
 
 static void botReset(PlayLayer* pl) {
+    ++g_resetGen;
     g_ourReset = true;
     pl->resetLevel();
     g_ourReset = false;
@@ -603,6 +615,7 @@ struct Solver {
     uint64_t steps = 0;
     uint64_t stepsAtBest = 0;
     int checkStalls = 0;
+    bool savesDieAtRestart = false; // saved states only work until the next restart
     int verifyRounds = 0;
     int lastFailTick = -1000000;
     int backoff = 240;
@@ -673,25 +686,40 @@ static void noteProgress(PlayLayer* pl, Solver& s, int tick) {
 }
 
 // Start (or restart) the search from a saved state, with the inputs that led there.
+// Whether a saved state can be loaded: never when saves are off, and only until the next
+// restart when the game spoils them at a restart.
+static bool saveUsable(Solver const& s, SaveP const& sv) {
+    return sv && !s.exact && (!s.savesDieAtRestart || sv->gen == g_resetGen);
+}
+
+// Restart and replay the recorded inputs up to a tick.
+static void replayTo(PlayLayer* pl, Solver& s, int tick) {
+    botReset(pl);
+    for (int t = 0; t < tick; ++t) {
+        applyInput(pl, s.inputs[t]);
+        stepTick(pl);
+        ++s.steps;
+    }
+}
+
 static void searchFrom(PlayLayer* pl, Solver& s, SaveP const& save, std::vector<uint8_t> prefix) {
     s.phase = Phase::Search;
-    s.base = save;
     s.path.clear();
     s.seen.clear();
     s.inputs = std::move(prefix);
     s.inputs.resize(save->tick);
-    if (s.exact) {
-        botReset(pl);
-        for (int t = 0; t < save->tick; ++t) {
-            applyInput(pl, s.inputs[t]);
-            stepTick(pl);
-            ++s.steps;
+    SaveP root = save;
+    if (saveUsable(s, save)) loadSave(pl, *save);
+    else {
+        replayTo(pl, s, save->tick);
+        if (!s.exact) {
+            if (auto fresh = makeSave(pl, save->tick)) root = fresh;
         }
     }
-    else loadSave(pl, *save);
+    s.base = root;
     Node b;
     b.tick = save->tick;
-    b.save = save;
+    b.save = root;
     b.count = (uint8_t)makeOptions(pl, b.opts);
     s.path.push_back(std::move(b));
     s.engineNode = 0;
@@ -699,28 +727,23 @@ static void searchFrom(PlayLayer* pl, Solver& s, SaveP const& save, std::vector<
     s.stepsAtBest = s.steps;
 }
 
-// Bring the engine to the state of path node k: load the nearest saved state at or before it,
-// then replay the recorded inputs.
+// Bring the engine to the state of path node k: load the nearest usable saved state at or
+// before it, then replay the recorded inputs. With none, restart and replay from the start.
 static void restoreNode(PlayLayer* pl, Solver& s, int k) {
-    if (s.exact) {
-        botReset(pl);
-        for (int t = 0; t < s.path[k].tick; ++t) {
-            applyInput(pl, s.inputs[t]);
-            stepTick(pl);
-            ++s.steps;
-        }
-        s.engineNode = k;
-        return;
-    }
     int j = k;
-    while (j > 0 && !s.path[j].save) --j;
-    loadSave(pl, *s.path[j].save);
-    for (int t = s.path[j].tick; t < s.path[k].tick; ++t) {
+    while (j >= 0 && !saveUsable(s, s.path[j].save)) --j;
+    int from = 0;
+    if (j >= 0) {
+        loadSave(pl, *s.path[j].save);
+        from = s.path[j].tick;
+    }
+    else botReset(pl);
+    for (int t = from; t < s.path[k].tick; ++t) {
         applyInput(pl, s.inputs[t]);
         stepTick(pl);
         ++s.steps;
     }
-    if (j != k && !g_died) s.path[k].save = makeSave(pl, s.path[k].tick);
+    if (j != k && !g_died && !s.exact) s.path[k].save = makeSave(pl, s.path[k].tick);
     s.engineNode = k;
 }
 
@@ -905,9 +928,11 @@ static void verifyFailed(PlayLayer* pl, Solver& s, int d) {
 
 // ---------------------------------------------------------------------------- physics check
 // Before solving, a quick check that the game plays the same way twice. Two runs from a restart
-// must match tick for tick, or nothing the solver finds would work for real. A saved state,
-// loaded and played on, must match playing on without it, or the solver rewinds by restarting
-// instead. Skipping object culling must not change anything, or fast search stays off.
+// must match tick for tick, or nothing the solver finds would work for real. Saved states are
+// used the way the solver uses them: one made right after a restart and one made mid-run, each
+// loaded again after another restart, must give the same game as playing straight through, or
+// the solver rewinds by restarting instead. Skipping object culling must not change anything,
+// or fast search stays off.
 
 constexpr int kCheckTicks = 720;
 constexpr int kCheckSaveAt = 120;
@@ -952,35 +977,55 @@ static bool physicsCheck(PlayLayer* pl, Solver& s) {
     if (!checkPlay(pl, s, 0, kCheckTicks, b)) return false;
     int restartDiff = firstDifference(a.states, 0, b.states);
 
+    auto worst = [](int x, int y) { return x < 0 ? y : y < 0 ? x : std::min(x, y); };
+    auto shift = [](int diff, int by) { return diff < 0 ? -1 : diff + by; };
     int at = std::min<int>(kCheckSaveAt, (int)a.states.size() / 2);
-    int saveDiff = -1, fastDiff = -1;
+    int madeDiff = -1, loadDiff = -1, restartLoadDiff = -1, fastDiff = -1;
     bool savesTested = false;
     if (restartDiff < 0 && at >= 10) {
-        CheckRun pre, c, d, e;
+        CheckRun c0, f0, d0, pre, c, f, e, d;
+        // a save made right after a restart, like the solver's starting point
+        botReset(pl);
+        auto save0 = makeSave(pl, 0);
+        if (save0) {
+            if (!checkPlay(pl, s, 0, kCheckTicks, c0)) return false;
+            loadSave(pl, *save0);
+            if (!checkPlay(pl, s, 0, kCheckTicks, f0)) return false;
+            botReset(pl);
+            loadSave(pl, *save0);
+            if (!checkPlay(pl, s, 0, kCheckTicks, d0)) return false;
+        }
+        // a save made mid-run: played on, loaded again, loaded with culling skipped, and loaded
+        // after a restart
         botReset(pl);
         if (!checkPlay(pl, s, 0, at, pre)) return false;
         auto save = makeSave(pl, at);
-        if (save) {
+        if (save0 && save) {
             if (!checkPlay(pl, s, at, kCheckTicks - at, c)) return false;
             loadSave(pl, *save);
-            if (!checkPlay(pl, s, at, kCheckTicks - at, d)) return false;
+            if (!checkPlay(pl, s, at, kCheckTicks - at, f)) return false;
             loadSave(pl, *save);
             g_skipVisibility = true;
             bool stepped = checkPlay(pl, s, at, kCheckTicks - at, e);
             g_skipVisibility = false;
             if (!stepped) return false;
+            botReset(pl);
+            loadSave(pl, *save);
+            if (!checkPlay(pl, s, at, kCheckTicks - at, d)) return false;
             savesTested = true;
-            // making a save must not change the game, and loading it must give the same game
-            int made = firstDifference(a.states, (size_t)at, c.states);
-            int loaded = firstDifference(c.states, 0, d.states);
-            saveDiff = made >= 0 ? made + at : loaded >= 0 ? loaded + at : -1;
-            fastDiff = firstDifference(d.states, 0, e.states);
-            if (fastDiff >= 0) fastDiff += at;
+            madeDiff = worst(firstDifference(a.states, 0, c0.states), shift(firstDifference(a.states, (size_t)at, c.states), at));
+            loadDiff = worst(firstDifference(a.states, 0, f0.states), shift(firstDifference(a.states, (size_t)at, f.states), at));
+            restartLoadDiff = worst(firstDifference(a.states, 0, d0.states), shift(firstDifference(a.states, (size_t)at, d.states), at));
+            fastDiff = shift(firstDifference(f.states, 0, e.states), at);
         }
     }
-    auto verdict = [](int diff) { return diff < 0 ? std::string("same") : fmt::format("differ from tick {}", diff); };
-    log::info("physics check: restarts {}, saved states {}, fast search {}", verdict(restartDiff),
-        savesTested ? verdict(saveDiff) : std::string("not tested"), savesTested ? verdict(fastDiff) : std::string("not tested"));
+    auto verdict = [&](int diff) {
+        if (!savesTested) return std::string("not tested");
+        return diff < 0 ? std::string("same") : fmt::format("differ from tick {}", diff);
+    };
+    log::info("physics check: restarts {}, making a save {}, loading a save {}, loading after a restart {}, fast search {}",
+        restartDiff < 0 ? std::string("same") : fmt::format("differ from tick {}", restartDiff), verdict(madeDiff),
+        verdict(loadDiff), verdict(restartLoadDiff), verdict(fastDiff));
     if (restartDiff >= 0) {
         auto names = gameplayModNames();
         failSolve(pl, names.empty()
@@ -988,9 +1033,13 @@ static bool physicsCheck(PlayLayer* pl, Solver& s) {
             : fmt::format("Autopilot can't solve this: the game doesn't play the same way twice. Try turning off: {}", names));
         return true;
     }
-    if (!savesTested || saveDiff >= 0) {
+    if (!savesTested || madeDiff >= 0 || loadDiff >= 0) {
         s.exact = true;
         log::info("saved states don't restore the game exactly here, rewinding by restarting instead (slower)");
+    }
+    else if (restartLoadDiff >= 0) {
+        s.savesDieAtRestart = true;
+        log::info("saved states stop working after a restart here, so they're remade after each one");
     }
     if (!savesTested || fastDiff >= 0) s.fast = false;
     searchFrom(pl, s, s.start, {});
