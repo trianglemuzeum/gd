@@ -1,4 +1,4 @@
-# Autopilot 2.4 (Geometry Dash 2.2091, Geode 6)
+# Autopilot 2.5 (Geometry Dash 2.2091, Geode 6)
 
 A Geode mod with assists that make hard parts easier, plus an Autopilot that can play classic
 levels by itself.
@@ -71,6 +71,7 @@ level gets updated, it's solved again automatically.
 | Toggle key | Defaults to F8 |
 | Show popups | On/off, solved and problem popups. **Turn this off before anyone is watching.** |
 | Ignore my clicks while on | Your clicks do nothing while the bot plays |
+| Pause other mods while it plays | On by default. Switches off other mods' physics hooks (Click Between Frames, noclip, speed hacks, practice fixes) while Autopilot runs, and back on after |
 | Click sounds | The bot's clicks make real click sounds (the astra pack from Cadence). On by default |
 | Click sounds for your clicks | Plays the same sounds when you click yourself. Off by default |
 | Click volume | 0 to 100%, 80% by default |
@@ -109,4 +110,7 @@ To use a different pack, replace those files with your own WAV files named `down
   at that spot.
 - **"run stopped working, solving again":** a saved run didn't replay the same way. Send the
   log if it keeps happening.
-- **Turn off other bots, macros, speedhacks and "click between frames" mods** while using it.
+- **Other mods:** while Autopilot runs, it switches off other mods' hooks on the game's physics
+  (Click Between Frames, noclip, speed hacks, practice fixes) and switches them back on after.
+  Before solving, it checks that the game plays the same way twice. If it says it doesn't, turn
+  off the mods it names and try again.
