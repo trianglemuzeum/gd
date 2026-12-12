@@ -79,6 +79,7 @@ struct Settings {
     bool clickSounds = true;
     bool clickYours = false;
     int clickVolume = 80;
+    bool pauseOthers = true;
 };
 
 static Settings S;
@@ -109,6 +110,7 @@ static void loadSettings() {
     S.clickSounds = mod->getSettingValue<bool>("click-sounds");
     S.clickYours = mod->getSettingValue<bool>("click-sounds-yours");
     S.clickVolume = std::clamp((int)mod->getSettingValue<int64_t>("click-volume"), 0, 100);
+    S.pauseOthers = mod->getSettingValue<bool>("pause-other-mods");
 }
 
 // ================================================================================== state
@@ -364,6 +366,130 @@ static void notify(std::string const& text, bool good) {
     Notification::create(text, good ? NotificationIcon::Success : NotificationIcon::Warning, 2.f)->show();
 }
 
+// ============================================================================== other mods
+// Other mods' hooks on the game's physics make runs that worked in the solver fail for real:
+// Click Between Frames splits steps by the wall clock, speed and TPS hacks change the step,
+// noclip hides deaths, and practice fixes change what saved states put back. While Autopilot
+// solves or plays, those hooks are switched off; they come back when it stops. Switching only
+// ever happens at the start of a frame, outside the game's update, so no hook is changed while
+// its function is running.
+
+constexpr std::string_view kGameplayFns[] = {
+    "GJBaseGameLayer::update",
+    "GJBaseGameLayer::processCommands",
+    "GJBaseGameLayer::processQueuedButtons",
+    "GJBaseGameLayer::handleButton",
+    "GJBaseGameLayer::checkCollisions",
+    "GJBaseGameLayer::collisionCheckObjects",
+    "PlayLayer::destroyPlayer",
+    "PlayLayer::resetLevel",
+    "PlayLayer::resetLevelFromStart",
+    "PlayLayer::createCheckpoint",
+    "PlayLayer::loadFromCheckpoint",
+    "PlayLayer::removeCheckpoint",
+    "PlayLayer::levelComplete",
+    "PlayLayer::playEndAnimationToPos",
+    "PlayLayer::updateVisibility",
+    "PlayLayer::checkForEnd",
+    "PlayerObject::update",
+    "PlayerObject::pushButton",
+    "PlayerObject::releaseButton",
+    "PlayerObject::updateRotation",
+    "PlayerObject::updateShipRotation",
+    "PlayerObject::collidedWithObject",
+};
+
+// Globed switches its own hooks on and off as you join and leave levels, and doesn't change the
+// physics, so it's left alone.
+constexpr std::string_view kNeverPause[] = { "geode.loader", "dankmeme.globed2" };
+
+static bool g_othersPaused = false;  // what is switched off right now
+static bool g_othersWanted = false;  // what should be
+static bool g_othersQueued = false;
+static std::vector<Hook*> g_pausedHooks;
+
+static bool isGameplayFn(std::string_view name) {
+    return std::find(std::begin(kGameplayFns), std::end(kGameplayFns), name) != std::end(kGameplayFns);
+}
+
+// Other mods with switched-on hooks on the physics.
+static std::vector<std::pair<Mod*, std::vector<Hook*>>> otherGameplayHooks() {
+    std::vector<std::pair<Mod*, std::vector<Hook*>>> out;
+    for (auto mod : Loader::get()->getAllMods()) {
+        if (!mod || !mod->isLoaded()) continue;
+        std::string id(mod->getID());
+        if (id == GEODE_MOD_ID) continue;
+        if (std::find(std::begin(kNeverPause), std::end(kNeverPause), id) != std::end(kNeverPause)) continue;
+        std::vector<Hook*> hooks;
+        for (auto h : mod->getHooks()) {
+            if (h && h->isEnabled() && isGameplayFn(h->getDisplayName())) hooks.push_back(h);
+        }
+        if (!hooks.empty()) out.push_back({ mod, std::move(hooks) });
+    }
+    return out;
+}
+
+// Names of the mods (Globed included) that still hook the physics, for messages.
+static std::string gameplayModNames() {
+    std::vector<std::string> names;
+    for (auto mod : Loader::get()->getAllMods()) {
+        if (!mod || !mod->isLoaded()) continue;
+        std::string id(mod->getID());
+        if (id == GEODE_MOD_ID || id == "geode.loader") continue;
+        for (auto h : mod->getHooks()) {
+            if (h && h->isEnabled() && isGameplayFn(h->getDisplayName())) {
+                names.push_back(std::string(mod->getName()));
+                break;
+            }
+        }
+    }
+    std::string out;
+    for (auto const& n : names) out += (out.empty() ? "" : ", ") + n;
+    return out;
+}
+
+static void syncOthers() {
+    g_othersQueued = false;
+    if (g_othersWanted && !g_othersPaused) {
+        std::string names;
+        for (auto& [mod, hooks] : otherGameplayHooks()) {
+            int n = 0;
+            for (auto h : hooks) {
+                if (h->disable().isOk()) {
+                    g_pausedHooks.push_back(h);
+                    ++n;
+                }
+            }
+            if (n) names += fmt::format("{}{} ({})", names.empty() ? "" : ", ", std::string(mod->getName()), n);
+        }
+        g_othersPaused = true;
+        log::info("switched off other mods' physics hooks while Autopilot runs: {}", names.empty() ? "none found" : names);
+    }
+    else if (!g_othersWanted && g_othersPaused) {
+        int n = 0;
+        for (auto h : g_pausedHooks) {
+            if (!h->isEnabled() && h->enable().isOk()) ++n;
+        }
+        if (n) log::info("switched {} hooks of other mods back on", n);
+        g_pausedHooks.clear();
+        g_othersPaused = false;
+    }
+}
+
+static void wantOthersPaused(bool want) {
+    g_othersWanted = want;
+    if (g_othersPaused != want && !g_othersQueued) {
+        g_othersQueued = true;
+        queueInMainThread([] { syncOthers(); });
+    }
+}
+
+// True when Autopilot may run: other mods' physics hooks are off (or that setting is off).
+static bool othersReady() {
+    wantOthersPaused(S.pauseOthers);
+    return !S.pauseOthers || g_othersPaused;
+}
+
 // =============================================================================== run files
 
 static std::string levelKey(PlayLayer* pl) {
@@ -456,7 +582,7 @@ struct Sweep {
     int moved = 0;
 };
 
-enum class Phase { Search, Verify, Sweep, VerifyVariant };
+enum class Phase { Check, Search, Verify, Sweep, VerifyVariant };
 
 struct Solver {
     Phase phase = Phase::Search;
@@ -476,6 +602,7 @@ struct Solver {
     float curPct = 0.f;
     uint64_t steps = 0;
     uint64_t stepsAtBest = 0;
+    int checkStalls = 0;
     int verifyRounds = 0;
     int lastFailTick = -1000000;
     int backoff = 240;
@@ -776,6 +903,100 @@ static void verifyFailed(PlayLayer* pl, Solver& s, int d) {
     searchFrom(pl, s, from, std::move(prefix));
 }
 
+// ---------------------------------------------------------------------------- physics check
+// Before solving, a quick check that the game plays the same way twice. Two runs from a restart
+// must match tick for tick, or nothing the solver finds would work for real. A saved state,
+// loaded and played on, must match playing on without it, or the solver rewinds by restarting
+// instead. Skipping object culling must not change anything, or fast search stays off.
+
+constexpr int kCheckTicks = 720;
+constexpr int kCheckSaveAt = 120;
+
+static uint8_t checkInput(int t) {
+    return (t % 48) < 10 ? 1 : 0;
+}
+
+struct CheckRun {
+    std::vector<TickState> states;
+};
+
+// Plays the check pattern from tick `from` for up to n ticks, stopping at a death or the end.
+// False if the game didn't step.
+static bool checkPlay(PlayLayer* pl, Solver& s, int from, int n, CheckRun& out) {
+    for (int t = from; t < from + n; ++t) {
+        applyInput(pl, checkInput(t));
+        if (!stepTick(pl)) return false;
+        ++s.steps;
+        out.states.push_back(tickState(pl));
+        if (g_died || g_finished) break;
+    }
+    return true;
+}
+
+// The first index where two runs differ, or -1.
+static int firstDifference(std::vector<TickState> const& a, size_t aFrom, std::vector<TickState> const& b) {
+    size_t n = a.size() > aFrom ? std::min(a.size() - aFrom, b.size()) : 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!sameState(a[aFrom + i], b[i])) return (int)i;
+    }
+    if (a.size() - std::min(a.size(), aFrom) != b.size()) return (int)n;
+    return -1;
+}
+
+// False when the game didn't step and the check has to try again next frame.
+static bool physicsCheck(PlayLayer* pl, Solver& s) {
+    CheckRun a, b;
+    botReset(pl);
+    if (!checkPlay(pl, s, 0, kCheckTicks, a)) return false;
+    botReset(pl);
+    if (!checkPlay(pl, s, 0, kCheckTicks, b)) return false;
+    int restartDiff = firstDifference(a.states, 0, b.states);
+
+    int at = std::min<int>(kCheckSaveAt, (int)a.states.size() / 2);
+    int saveDiff = -1, fastDiff = -1;
+    bool savesTested = false;
+    if (restartDiff < 0 && at >= 10) {
+        CheckRun pre, c, d, e;
+        botReset(pl);
+        if (!checkPlay(pl, s, 0, at, pre)) return false;
+        auto save = makeSave(pl, at);
+        if (save) {
+            if (!checkPlay(pl, s, at, kCheckTicks - at, c)) return false;
+            loadSave(pl, *save);
+            if (!checkPlay(pl, s, at, kCheckTicks - at, d)) return false;
+            loadSave(pl, *save);
+            g_skipVisibility = true;
+            bool stepped = checkPlay(pl, s, at, kCheckTicks - at, e);
+            g_skipVisibility = false;
+            if (!stepped) return false;
+            savesTested = true;
+            // making a save must not change the game, and loading it must give the same game
+            int made = firstDifference(a.states, (size_t)at, c.states);
+            int loaded = firstDifference(c.states, 0, d.states);
+            saveDiff = made >= 0 ? made + at : loaded >= 0 ? loaded + at : -1;
+            fastDiff = firstDifference(d.states, 0, e.states);
+            if (fastDiff >= 0) fastDiff += at;
+        }
+    }
+    auto verdict = [](int diff) { return diff < 0 ? std::string("same") : fmt::format("differ from tick {}", diff); };
+    log::info("physics check: restarts {}, saved states {}, fast search {}", verdict(restartDiff),
+        savesTested ? verdict(saveDiff) : std::string("not tested"), savesTested ? verdict(fastDiff) : std::string("not tested"));
+    if (restartDiff >= 0) {
+        auto names = gameplayModNames();
+        failSolve(pl, names.empty()
+            ? std::string("Autopilot can't solve this level: it doesn't play the same way twice")
+            : fmt::format("Autopilot can't solve this: the game doesn't play the same way twice. Try turning off: {}", names));
+        return true;
+    }
+    if (!savesTested || saveDiff >= 0) {
+        s.exact = true;
+        log::info("saved states don't restore the game exactly here, rewinding by restarting instead (slower)");
+    }
+    if (!savesTested || fastDiff >= 0) s.fast = false;
+    searchFrom(pl, s, s.start, {});
+    return true;
+}
+
 // --------------------------------------------------------------------------- human timing
 
 static void startSweep(PlayLayer* pl, Solver& s) {
@@ -924,8 +1145,9 @@ static void beginSolve(PlayLayer* pl) {
         failSolve(pl, "Autopilot couldn't save the game state in this level");
         return;
     }
-    log::info("solving level {}", g_key);
-    searchFrom(pl, s, s.start, {});
+    auto others = gameplayModNames();
+    log::info("solving level {} (other mods still on the physics: {})", g_key, others.empty() ? "none" : others);
+    s.phase = Phase::Check;
 }
 
 static void finishSolve(PlayLayer* pl) {
@@ -967,6 +1189,9 @@ static void updateOverlay(Solver& s) {
     auto secs = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - s.began).count();
     std::string text;
     switch (s.phase) {
+        case Phase::Check:
+            text = "Checking that the game plays the same way twice";
+            break;
         case Phase::Search:
             text = fmt::format("Searching: {:.0f}%   furthest {:.0f}%   {}:{:02}", s.curPct, s.bestPct, secs / 60, secs % 60);
             break;
@@ -991,6 +1216,12 @@ static void solveFrame(PlayLayer* pl) {
         else if (s.phase == Phase::Sweep) startSweep(pl, s);
     }
     switch (s.phase) {
+        case Phase::Check:
+            if (!physicsCheck(pl, s) && ++s.checkStalls > 30) {
+                log::info("physics check skipped: the game wouldn't step");
+                searchFrom(pl, s, s.start, {});
+            }
+            break;
         case Phase::Search:
             g_skipVisibility = s.fast;
             searchSlice(pl, s, deadline);
@@ -1775,6 +2006,7 @@ static bool blocksUserInput(GJBaseGameLayer* gl) {
 
 static void startBot(PlayLayer* pl) {
     if (!botAllowed(pl) || g_gaveUp) return;
+    if (!othersReady()) return; // starts next frame, once other mods' physics hooks are off
     if (g_haveRun) {
         g_mode = Mode::Playing;
         g_play = Play{};
@@ -1797,6 +2029,7 @@ static void onLevelLoaded(PlayLayer* pl) {
 }
 
 static void onLevelExit() {
+    wantOthersPaused(false);
     leaveAssists();
     if (g_mode == Mode::Solving) endSolveUI();
     g_solver.reset();
@@ -1908,6 +2141,9 @@ class $modify(APGameLayer, GJBaseGameLayer) {
             return;
         }
         ap::loadSettings();
+        if (ap::g_mode == ap::Mode::Idle && !(ap::g_active && !ap::g_gaveUp && ap::botAllowed(pl))) {
+            ap::wantOthersPaused(false);
+        }
         if (ap::g_mode == ap::Mode::Solving && ap::g_solver) {
             ap::solveFrame(pl);
             return;
