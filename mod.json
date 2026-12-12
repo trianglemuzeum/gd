@@ -5,9 +5,9 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.3.0",
+	"version": "v2.4.0",
 	"developer": "You",
-	"description": "Autopilot plus assists: straight fly, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping and hitbox display.",
+	"description": "Autopilot plus assists: straight fly, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
 		"menu-key": {
 			"type": "keybind",
@@ -130,6 +130,26 @@
 			"name": "Ignore my clicks while on",
 			"description": "While Autopilot plays, your own clicks do nothing, so you can click along for show.",
 			"default": true
+		},
+		"click-sounds": {
+			"type": "bool",
+			"name": "Click sounds",
+			"description": "Autopilot's clicks make real click sounds (the astra pack from Cadence): a press sound when it clicks and a release sound when it lets go, a random one each time with a tiny pitch change, so it sounds like someone actually playing.",
+			"default": true
+		},
+		"click-sounds-yours": {
+			"type": "bool",
+			"name": "Click sounds for your clicks",
+			"description": "Also play the click sounds when you click yourself.",
+			"default": false
+		},
+		"click-volume": {
+			"type": "int",
+			"name": "Click volume (%)",
+			"description": "How loud the click sounds are.",
+			"default": 80,
+			"min": 0,
+			"max": 100
 		},
 		"human-timing": {
 			"type": "bool",
