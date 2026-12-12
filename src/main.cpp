@@ -27,12 +27,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <random>
@@ -72,6 +75,10 @@ struct Settings {
     int waveSpamCps = 25;
     bool shipSpam = true;
     int leniency = 6;
+    // click sounds
+    bool clickSounds = true;
+    bool clickYours = false;
+    int clickVolume = 80;
 };
 
 static Settings S;
@@ -99,6 +106,9 @@ static void loadSettings() {
     S.waveSpamCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-spam-cps"), 6, 60);
     S.shipSpam = mod->getSettingValue<bool>("ship-spam-assist");
     S.leniency = std::clamp((int)mod->getSettingValue<int64_t>("click-leniency"), 0, 12);
+    S.clickSounds = mod->getSettingValue<bool>("click-sounds");
+    S.clickYours = mod->getSettingValue<bool>("click-sounds-yours");
+    S.clickVolume = std::clamp((int)mod->getSettingValue<int64_t>("click-volume"), 0, 100);
 }
 
 // ================================================================================== state
@@ -488,6 +498,7 @@ struct Play {
     int attempt = 0;
     int throwAt = -1;
     int baseFails = 0;
+    uint8_t lastIn = 0; // the input of the last tick, for the click sounds
 };
 
 static Play g_play;
@@ -1024,10 +1035,244 @@ static void solveFrame(PlayLayer* pl) {
     }
 }
 
+// =========================================================================== click sounds
+// The astra click pack from Cadence (the Dashblox replay macro), played the way Cadence plays
+// it: a random press sample when the button goes down and a release sample when it comes up,
+// never the same one twice in a row, each with a tiny random pitch and volume change so no two
+// clicks are exactly alike. The samples are WAV files in the mod's config folder, under
+// "clicks" (geode/config/you.autopilot/clicks). Samples packed into the mod's resources are used
+// if that folder has none.
+
+struct ClickPack {
+    std::vector<FMOD::Sound*> press, release;
+    int lastPress = -1, lastRelease = -1;
+    FMOD::System* system = nullptr; // the sound system the samples were made in
+};
+
+static ClickPack g_clicks;
+static std::mt19937 g_clickRng{ std::random_device{}() };
+constexpr float kClickVary = 0.02f; // up to +-2% pitch and about +-0.75 dB, like Cadence
+
+// A WAV file (8/16/24/32-bit or float, mono or stereo, any rate) as 16-bit samples, with the
+// silence before the click cut off (1 ms is kept) and anything past half a second faded out.
+static bool readClickWav(std::filesystem::path const& path, std::vector<int16_t>& pcm, int& channels, int& rate) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (d.size() < 12 || std::memcmp(d.data(), "RIFF", 4) != 0 || std::memcmp(d.data() + 8, "WAVE", 4) != 0) return false;
+    auto u16 = [&](size_t p) { return (uint32_t)d[p] | ((uint32_t)d[p + 1] << 8); };
+    auto u32 = [&](size_t p) { return u16(p) | (u16(p + 2) << 16); };
+    int tag = 0, ch = 0, bits = 0;
+    rate = 0;
+    size_t dataPos = 0, dataLen = 0;
+    bool haveFmt = false, haveData = false;
+    size_t pos = 12;
+    while (pos + 8 <= d.size()) {
+        uint32_t size = u32(pos + 4);
+        size_t body = pos + 8;
+        size_t avail = std::min<size_t>(size, d.size() - body);
+        if (std::memcmp(d.data() + pos, "fmt ", 4) == 0 && avail >= 16) {
+            tag = (int)u16(body);
+            ch = (int)u16(body + 2);
+            rate = (int)u32(body + 4);
+            bits = (int)u16(body + 14);
+            if (tag == 0xFFFE && avail >= 26) tag = (int)u16(body + 24); // extensible: real tag in the GUID
+            haveFmt = true;
+        }
+        else if (std::memcmp(d.data() + pos, "data", 4) == 0) {
+            dataPos = body;
+            dataLen = avail;
+            haveData = true;
+        }
+        pos = body + (size_t)size + (size & 1);
+    }
+    bool known = (tag == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (tag == 3 && (bits == 32 || bits == 64));
+    if (!haveFmt || !haveData || !known || ch < 1 || rate < 1000) return false;
+    size_t bytes = (size_t)bits / 8;
+    size_t frames = dataLen / (bytes * (size_t)ch);
+    if (frames == 0) return false;
+    int outCh = std::min(ch, 2);
+    std::vector<float> a(frames * outCh);
+    for (size_t i = 0; i < frames; ++i) {
+        for (int c = 0; c < outCh; ++c) {
+            size_t p = dataPos + (i * (size_t)ch + (size_t)c) * bytes;
+            float v;
+            if (tag == 3 && bits == 32) {
+                float x;
+                std::memcpy(&x, &d[p], 4);
+                v = x;
+            }
+            else if (tag == 3) {
+                double x;
+                std::memcpy(&x, &d[p], 8);
+                v = (float)x;
+            }
+            else if (bits == 8) v = ((float)d[p] - 128.f) / 128.f;
+            else if (bits == 16) v = (float)(int16_t)u16(p) / 32768.f;
+            else if (bits == 24) {
+                int32_t x = (int32_t)(d[p] | (d[p + 1] << 8) | (d[p + 2] << 16));
+                if (x & 0x800000) x -= 0x1000000;
+                v = (float)x / 8388608.f;
+            }
+            else v = (float)(int32_t)u32(p) / 2147483648.f;
+            a[i * outCh + c] = std::isfinite(v) ? v : 0.f;
+        }
+    }
+    float peak = 0.f;
+    for (float v : a) peak = std::max(peak, std::abs(v));
+    size_t start = 0;
+    if (peak > 0.f) {
+        size_t keep = (size_t)rate / 1000;
+        for (size_t i = 0; i < frames; ++i) {
+            float m = 0.f;
+            for (int c = 0; c < outCh; ++c) m = std::max(m, std::abs(a[i * outCh + c]));
+            if (m > peak * 0.05f) {
+                start = i > keep ? i - keep : 0;
+                break;
+            }
+        }
+    }
+    size_t n = frames - start;
+    size_t cap = (size_t)rate / 2;
+    size_t fade = 0;
+    if (n > cap) {
+        n = cap;
+        fade = std::max<size_t>(2, (size_t)rate * 30 / 1000);
+    }
+    pcm.resize(n * outCh);
+    for (size_t i = 0; i < n; ++i) {
+        float g = 1.f;
+        if (fade && i + fade >= n) g = 1.f - (float)(i + fade - n) / (float)(fade - 1);
+        for (int c = 0; c < outCh; ++c) {
+            float v = std::clamp(a[(start + i) * outCh + c] * g, -1.f, 1.f);
+            pcm[i * outCh + c] = (int16_t)(v * 32767.f);
+        }
+    }
+    channels = outCh;
+    return true;
+}
+
+static std::string lowerStr(std::string s) {
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// 0: a press sample (press*.wav, down*.wav), 1: a release sample (release*.wav, up*.wav), -1: neither.
+static int clickKind(std::filesystem::path const& p) {
+    if (lowerStr(p.extension().string()) != ".wav") return -1;
+    auto name = lowerStr(p.stem().string());
+    std::string id = lowerStr(GEODE_MOD_ID);
+    if (name.rfind(id, 0) == 0) {
+        name.erase(0, id.size());
+        while (!name.empty() && (name[0] == '_' || name[0] == '.' || name[0] == '-' || name[0] == '/')) name.erase(0, 1);
+    }
+    auto starts = [&](char const* s) { return name.rfind(s, 0) == 0; };
+    if (starts("press") || starts("down")) return 0;
+    if (starts("release") || starts("up")) return 1;
+    return -1;
+}
+
+static std::vector<std::filesystem::path> clickFiles(std::filesystem::path const& dir) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return out;
+    std::filesystem::recursive_directory_iterator it(dir, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code e2;
+        if (it->is_regular_file(e2) && clickKind(it->path()) >= 0) out.push_back(it->path());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+static FMOD::System* soundSystem() {
+    auto fm = FMODAudioEngine::sharedEngine();
+    return fm ? fm->m_system : nullptr;
+}
+
+static void loadClicks() {
+    auto sys = soundSystem();
+    // samples from a sound system the game has since replaced are already gone with it
+    if (g_clicks.system && g_clicks.system == sys) {
+        for (auto s : g_clicks.press) s->release();
+        for (auto s : g_clicks.release) s->release();
+    }
+    g_clicks = ClickPack{};
+    if (!sys) return;
+    g_clicks.system = sys;
+    auto custom = std::filesystem::path(Mod::get()->getConfigDir().native()) / "clicks";
+    std::error_code ec;
+    std::filesystem::create_directories(custom, ec);
+    auto files = clickFiles(custom);
+    bool own = std::any_of(files.begin(), files.end(), [](auto const& p) { return clickKind(p) == 0; });
+    if (!own) files = clickFiles(std::filesystem::path(Mod::get()->getResourcesDir().native()));
+    int skipped = 0;
+    for (auto const& f : files) {
+        std::vector<int16_t> pcm;
+        int ch = 0, rate = 0;
+        if (!readClickWav(f, pcm, ch, rate)) {
+            ++skipped;
+            continue;
+        }
+        FMOD_CREATESOUNDEXINFO ex;
+        std::memset(&ex, 0, sizeof(ex));
+        ex.cbsize = sizeof(ex);
+        ex.length = (unsigned int)(pcm.size() * sizeof(int16_t));
+        ex.numchannels = ch;
+        ex.defaultfrequency = rate;
+        ex.format = FMOD_SOUND_FORMAT_PCM16;
+        FMOD::Sound* s = nullptr;
+        auto mode = FMOD_OPENMEMORY | FMOD_OPENRAW | FMOD_CREATESAMPLE | FMOD_LOOP_OFF | FMOD_2D;
+        if (sys->createSound(reinterpret_cast<char const*>(pcm.data()), mode, &ex, &s) != FMOD_OK || !s) {
+            ++skipped;
+            continue;
+        }
+        (clickKind(f) == 0 ? g_clicks.press : g_clicks.release).push_back(s);
+    }
+    log::info("click sounds: {} press + {} release samples ({}){}", g_clicks.press.size(), g_clicks.release.size(),
+        own ? "from the config folder" : "from the mod's resources", skipped ? fmt::format(", {} files skipped", skipped) : "");
+}
+
+static void playClick(bool down) {
+    if (S.clickVolume <= 0) return;
+    auto sys = soundSystem();
+    if (!sys) return;
+    if (sys != g_clicks.system) loadClicks();
+    auto& list = down ? g_clicks.press : g_clicks.release;
+    if (list.empty()) return;
+    int& last = down ? g_clicks.lastPress : g_clicks.lastRelease;
+    int n = (int)list.size();
+    int i = (int)(g_clickRng() % (uint32_t)n);
+    if (n > 1 && i == last) i = (i + 1 + (int)(g_clickRng() % (uint32_t)(n - 1))) % n;
+    last = i;
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    float pitch = 1.f + u(g_clickRng) * kClickVary;
+    float volume = (float)S.clickVolume / 100.f * std::pow(10.f, u(g_clickRng) * kClickVary * 37.5f / 20.f);
+    FMOD::Channel* channel = nullptr;
+    if (sys->playSound(list[i], nullptr, true, &channel) != FMOD_OK || !channel) return;
+    channel->setVolume(std::min(volume, 1.f));
+    channel->setPitch(pitch);
+    channel->setPaused(false);
+}
+
+// Autopilot's clicks: a press or release sound whenever its input changes (both hands in
+// two-player levels).
+static void botClicks(PlayLayer* pl, uint8_t in) {
+    uint8_t mask = twoPlayer(pl) ? 3 : 1;
+    uint8_t now = in & mask;
+    uint8_t changed = (uint8_t)(now ^ g_play.lastIn);
+    g_play.lastIn = now;
+    if (!S.clickSounds) return;
+    for (uint8_t bit = 1; bit <= 2; bit <<= 1) {
+        if (changed & bit) playClick((now & bit) != 0);
+    }
+}
+
 // =============================================================================== playback
 
 
 static void onPlaybackReset(PlayLayer* pl) {
+    botClicks(pl, 0); // a button still down from the last attempt is let go
     normalizeAfterReset(pl);
     g_play.t = 0;
     g_play.acc = 0.0;
@@ -1066,6 +1311,7 @@ static void playFrame(PlayLayer* pl, float dt) {
         uint8_t in = g_play.t < (int)line.size() ? line[g_play.t] : 0;
         if (g_play.throwAt >= 0 && g_play.t >= g_play.throwAt) in = (uint8_t)(g_play.t < g_play.throwAt + 600 ? in ^ 1 : 0);
         applyInput(pl, in);
+        botClicks(pl, in);
         if (!stepTick(pl)) {
             g_play.acc = 0.0;
             break;
@@ -1546,6 +1792,7 @@ static void onLevelLoaded(PlayLayer* pl) {
     g_key = levelKey(pl);
     g_haveRun = S.saveRuns && loadRun();
     setupAssists(pl);
+    if (S.clickSounds || S.clickYours) loadClicks(); // picks up new files in the config folder
     log::info("level {} loaded, bot is {}, {}", g_key, g_active ? "on" : "off", g_haveRun ? "saved run found" : "no saved run");
 }
 
@@ -1702,6 +1949,9 @@ class $modify(APGameLayer, GJBaseGameLayer) {
         if (button == 1) {
             auto pl = PlayLayer::get();
             bool split = pl && ap::twoPlayer(pl);
+            if (pl && ap::S.clickYours && ap::g_mode == ap::Mode::Idle && down != ap::A.userHeld[split && !isPlayer1 ? 1 : 0]) {
+                ap::playClick(down);
+            }
             if ((!split || isPlayer1) && down && !ap::A.userHeld[0]) ap::notePress();
             if (pl && !split && down) {
                 if (!ap::A.userHeld[0]) ap::noteLenientPress(pl, 0);
