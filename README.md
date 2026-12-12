@@ -1,4 +1,4 @@
-# Autopilot 2.3 (Geometry Dash 2.2091, Geode 6)
+# Autopilot 2.4 (Geometry Dash 2.2091, Geode 6)
 
 A Geode mod with assists that make hard parts easier, plus an Autopilot that can play classic
 levels by itself.
@@ -71,6 +71,9 @@ level gets updated, it's solved again automatically.
 | Toggle key | Defaults to F8 |
 | Show popups | On/off, solved and problem popups. **Turn this off before anyone is watching.** |
 | Ignore my clicks while on | Your clicks do nothing while the bot plays |
+| Click sounds | The bot's clicks make real click sounds (the astra pack from Cadence). On by default |
+| Click sounds for your clicks | Plays the same sounds when you click yourself. Off by default |
+| Click volume | 0 to 100%, 80% by default |
 | Human timing | Makes the differently-timed copies described above |
 | Timing spread | How many ticks earlier a click may move (240 ticks = 1 second) |
 | Shortest click | Clicks shorter than this are held longer when that's safe |
@@ -80,6 +83,14 @@ level gets updated, it's solved again automatically.
 | Solver step | How often the solver may change the input. It drops to 1 by itself if needed |
 | Solve time per frame | Higher solves faster; the progress screen updates less often |
 | Remember solved levels | Saves runs so levels don't have to be solved again |
+
+### Click sounds
+
+The click sounds are the astra pack from Cadence: 50 press sounds and 29 release sounds, in the
+game folder under `geode/config/you.autopilot/clicks`. Each click picks a random one (never the
+same one twice in a row) with a tiny pitch and volume change, the same way Cadence plays them.
+To use a different pack, replace those files with your own WAV files named `down_*.wav` (or
+`press*.wav`) and `up_*.wav` (or `release*.wav`), then reopen the level.
 
 ## Good to know
 
