@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.4.0",
+	"version": "v2.5.0",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
@@ -129,6 +129,12 @@
 			"type": "bool",
 			"name": "Ignore my clicks while on",
 			"description": "While Autopilot plays, your own clicks do nothing, so you can click along for show.",
+			"default": true
+		},
+		"pause-other-mods": {
+			"type": "bool",
+			"name": "Pause other mods while it plays",
+			"description": "While Autopilot solves or plays, other mods' hooks on the game's physics (Click Between Frames, noclip, speed hacks, practice fixes) are switched off, so the runs it finds work for real. They're switched back on when Autopilot stops or you leave the level.",
 			"default": true
 		},
 		"click-sounds": {
