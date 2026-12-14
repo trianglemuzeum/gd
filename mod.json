@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.6.0",
+	"version": "v2.7.0",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
