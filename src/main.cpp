@@ -120,6 +120,7 @@ enum class Mode { Idle, Solving, Playing };
 static Mode g_mode = Mode::Idle;
 static bool g_active = true;          // flipped by the toggle key
 static bool g_gaveUp = false;         // the solve failed in this level; wait for the toggle key
+static int g_resolves = 0;            // solves started again here because the run didn't play back
 static bool g_inStep = false;         // inside one of our own engine steps
 static int g_stepCalls = 0;           // processCommands calls, to tell whether a step happened
 static bool g_died = false;           // the player died during a solve step
@@ -280,11 +281,11 @@ using SaveP = std::shared_ptr<Save>;
 
 // How saved states are made and loaded. The physics check tries each way on the level and keeps
 // the first one that gives back exactly the same game. "Practice" makes the checkpoint with
-// practice mode on, the way the game makes its own. "Respawn" loads it the way the game does in
-// practice mode: a restart that puts you back at the checkpoint, instead of loading it on top of
-// the level as it is.
+// practice mode on, the way the game makes its own. "Players" also puts both players back from
+// the checkpoint after loading it, since loading a checkpoint on its own can leave the player
+// where it was.
 static bool g_createPractice = false;
-static bool g_loadRespawn = false;
+static bool g_loadPlayers = false;
 
 static SaveP makeSave(PlayLayer* pl, int tick) {
     bool was = pl->m_isPracticeMode;
@@ -298,8 +299,6 @@ static SaveP makeSave(PlayLayer* pl, int tick) {
     if (!cp) return nullptr;
     auto s = std::make_shared<Save>();
     s->cp = cp;
-    // keep it out of the game's own list of checkpoints
-    if (pl->m_checkpointArray && pl->m_checkpointArray->containsObject(cp)) pl->m_checkpointArray->removeObject(cp);
     s->seed = pl->m_randomSeed;
     s->held1 = pl->m_player1->m_holdingButtons;
     s->held2 = pl->m_player2->m_holdingButtons;
@@ -309,17 +308,11 @@ static SaveP makeSave(PlayLayer* pl, int tick) {
 }
 
 static void loadSave(PlayLayer* pl, Save const& s) {
-    if (g_loadRespawn && pl->m_checkpointArray) {
-        bool was = pl->m_isPracticeMode;
-        pl->m_isPracticeMode = true;
-        pl->m_checkpointArray->addObject(s.cp.data());
-        g_ourReset = true;
-        pl->resetLevel();
-        g_ourReset = false;
-        if (pl->m_checkpointArray->containsObject(s.cp.data())) pl->m_checkpointArray->removeObject(s.cp.data());
-        pl->m_isPracticeMode = was;
+    pl->loadFromCheckpoint(s.cp.data());
+    if (g_loadPlayers) {
+        if (s.cp->m_player1Checkpoint) pl->m_player1->loadFromCheckpoint(s.cp->m_player1Checkpoint);
+        if (s.cp->m_player2Checkpoint) pl->m_player2->loadFromCheckpoint(s.cp->m_player2Checkpoint);
     }
-    else pl->loadFromCheckpoint(s.cp.data());
     pl->m_randomSeed = s.seed;
     pl->m_player1->m_holdingButtons = s.held1;
     pl->m_player2->m_holdingButtons = s.held2;
@@ -614,6 +607,12 @@ struct Sweep {
     size_t k = 0;
     int t = 0;
     int moved = 0;
+    // built without saved states: every click moved at once, then checked from a restart, and
+    // the moves near wherever it dies are put back
+    bool byRestarts = false;
+    std::vector<std::pair<int, int>> edits; // [from, to) ticks whose bit 0 is flipped
+    int window = 120;
+    int repairs = 0;
 };
 
 enum class Phase { Check, Search, Verify, Sweep, VerifyVariant };
@@ -985,7 +984,7 @@ static void verifyFailed(PlayLayer* pl, Solver& s, int d) {
 constexpr int kCheckTicks = 720;
 constexpr int kCheckSaveAt = 120;
 constexpr int kCheckPatterns = 3;
-constexpr int kCheckWays = 4; // {normal, practice} make x {direct, respawn} load
+constexpr int kCheckWays = 4; // {normal, practice} make x {checkpoint only, checkpoint + players} load
 
 static uint8_t checkInput(int pattern, int t) {
     switch (pattern) {
@@ -1030,32 +1029,6 @@ static std::string describeDifference(std::vector<TickState> const& a, size_t aF
 
 static void finishCheck(PlayLayer* pl, Solver& s) {
     searchFrom(pl, s, s.start, {});
-}
-
-// The respawn way restarts the level in practice mode, which the game may not expect. A flag
-// file is kept while it's being tried: if the game ever goes down during that test, the flag is
-// still there next time and the respawn way is never tried again.
-static std::filesystem::path flagFile(char const* name) {
-    return std::filesystem::path(Mod::get()->getSaveDir().native()) / name;
-}
-
-static bool flagSet(char const* name) {
-    std::error_code ec;
-    return std::filesystem::exists(flagFile(name), ec);
-}
-
-static void setFlag(char const* name, bool on) {
-    std::error_code ec;
-    if (on) std::ofstream(flagFile(name)) << "1";
-    else std::filesystem::remove(flagFile(name), ec);
-}
-
-static void checkRespawnFlag() {
-    if (flagSet("respawn-testing")) {
-        setFlag("respawn-testing", false);
-        setFlag("respawn-off", true);
-        log::warn("the game went down while testing respawn loads last time, so they're off for good");
-    }
 }
 
 // One stage of the check. False when the game didn't step and the stage has to run again.
@@ -1123,25 +1096,17 @@ static bool physicsCheck(PlayLayer* pl, Solver& s) {
     int part = k % 3;
     if (way >= kCheckWays) {
         g_createPractice = false;
-        g_loadRespawn = false;
+        g_loadPlayers = false;
         s.exact = true;
         log::info("physics check: no way of loading saved states gives the same game, rewinding by restarting instead (slower)");
         finishCheck(pl, s);
         return true;
     }
     g_createPractice = way >= 2;
-    g_loadRespawn = way % 2 == 1;
-    auto wayName = fmt::format("{} make, {} load", g_createPractice ? "practice" : "normal", g_loadRespawn ? "respawn" : "direct");
-    auto nextWay = [&] {
-        if (g_loadRespawn) setFlag("respawn-testing", false);
-        c.stage = kCheckPatterns + 2 + (way + 1) * 3;
-    };
-    if (g_loadRespawn && (!pl->m_checkpointArray || flagSet("respawn-off"))) {
-        nextWay();
-        return true;
-    }
+    g_loadPlayers = way % 2 == 1;
+    auto wayName = fmt::format("{} make, {}", g_createPractice ? "practice" : "normal", g_loadPlayers ? "checkpoint and players load" : "checkpoint load");
+    auto nextWay = [&] { c.stage = kCheckPatterns + 2 + (way + 1) * 3; };
     if (part == 0) {
-        if (g_loadRespawn) setFlag("respawn-testing", true);
         std::vector<TickState> pre;
         botReset(pl);
         if (!checkPlay(pl, s, c.pattern, 0, c.at, pre)) return false;
@@ -1174,7 +1139,6 @@ static bool physicsCheck(PlayLayer* pl, Solver& s) {
     if (!checkPlay(pl, s, c.pattern, c.at, kCheckTicks - c.at, d)) return false;
     int diff = firstDifference(c.a, (size_t)c.at, d);
     log::info("physics check, saves ({}): loading one after a restart {}", wayName, verdict(diff, d, (size_t)c.at));
-    if (g_loadRespawn) setFlag("respawn-testing", false);
     s.savesDieAtRestart = diff >= 0;
     log::info("using saved states ({}){}", wayName, s.savesDieAtRestart ? ", remade after each restart" : "");
     c.save.reset();
@@ -1185,6 +1149,8 @@ static bool physicsCheck(PlayLayer* pl, Solver& s) {
 
 // --------------------------------------------------------------------------- human timing
 
+static void buildCopyByRestarts(PlayLayer* pl, Solver& s);
+
 static void startSweep(PlayLayer* pl, Solver& s) {
     s.phase = Phase::Sweep;
     s.sweep = Sweep{};
@@ -1192,6 +1158,10 @@ static void startSweep(PlayLayer* pl, Solver& s) {
     auto const& line = s.solution;
     for (int t = 1; t < (int)line.size(); ++t) {
         if ((line[t] ^ line[t - 1]) & 1) s.sweep.switches.push_back(t);
+    }
+    if (s.exact) {
+        buildCopyByRestarts(pl, s);
+        return;
     }
     botReset(pl);
 }
@@ -1286,6 +1256,86 @@ static bool sweepOne(PlayLayer* pl, Solver& s) {
     return true;
 }
 
+// Without usable saved states: move every click at once (a press a little earlier, a hold a
+// little longer), then check the whole copy from a restart.
+static void buildCopyByRestarts(PlayLayer* pl, Solver& s) {
+    auto& w = s.sweep;
+    w.byRestarts = true;
+    auto& line = w.line;
+    int n = (int)line.size();
+    for (size_t k = 0; k < w.switches.size(); ++k) {
+        int at = w.switches[k];
+        int next = k + 1 < w.switches.size() ? w.switches[k + 1] : n;
+        bool press = (line[at] & 1) != 0;
+        int from = 0, to = 0;
+        if (press) {
+            int prevEnd = at - 1;
+            while (prevEnd >= 0 && !(line[prevEnd] & 1)) --prevEnd;
+            int room = at - (prevEnd + 1) - 2;
+            int maxShift = std::min(S.spread, room);
+            if (maxShift >= 1) {
+                from = at - triangular(1, maxShift);
+                to = at;
+            }
+        }
+        else {
+            int start = at - 1;
+            while (start > 0 && (line[start - 1] & 1)) --start;
+            int len = at - start;
+            int room = next - at - 2;
+            int want = (int)std::floor(S.holdExtra * rnd01());
+            if (len < S.minHold) want += S.minHold - len;
+            want = std::min(want, room);
+            if (want >= 1) {
+                from = at;
+                to = at + want;
+            }
+        }
+        if (to > from) {
+            for (int t = from; t < to; ++t) line[t] ^= 1;
+            w.edits.push_back({ from, to });
+        }
+    }
+    w.moved = (int)w.edits.size();
+    log::info("human-timing copy {}: moved {} of {} clicks, checking it from a restart", s.variantTries, w.moved, w.switches.size());
+    s.phase = Phase::VerifyVariant;
+    startRunner(pl, s.run, w.line, false);
+}
+
+// A copy built by restarts died at tick d: put back the moves near d (a wider stretch each
+// time) and check it again. False when there's nothing left to put back.
+static bool repairCopy(PlayLayer* pl, Solver& s, int d) {
+    auto& w = s.sweep;
+    if (!w.byRestarts || w.repairs >= 8 || w.edits.empty()) return false;
+    int undone = 0;
+    auto undo = [&](std::pair<int, int> e) {
+        for (int t = e.first; t < e.second; ++t) w.line[t] ^= 1;
+        ++undone;
+    };
+    for (auto it = w.edits.begin(); it != w.edits.end();) {
+        if (it->first <= d && it->first >= d - w.window) {
+            undo(*it);
+            it = w.edits.erase(it);
+        }
+        else ++it;
+    }
+    if (!undone) {
+        for (auto it = w.edits.rbegin(); it != w.edits.rend(); ++it) {
+            if (it->first <= d) {
+                undo(*it);
+                w.edits.erase(std::next(it).base());
+                break;
+            }
+        }
+    }
+    if (!undone) return false;
+    w.window *= 2;
+    ++w.repairs;
+    w.moved = (int)w.edits.size();
+    startRunner(pl, s.run, w.line, false);
+    return true;
+}
+
 static void sweepSlice(PlayLayer* pl, Solver& s, Clock::time_point deadline) {
     auto& w = s.sweep;
     while (Clock::now() < deadline) {
@@ -1327,8 +1377,7 @@ static void beginSolve(PlayLayer* pl) {
     g_run.seed = pl->m_randomSeed;
     normalizeAfterReset(pl);
     g_createPractice = false;
-    g_loadRespawn = false;
-    checkRespawnFlag();
+    g_loadPlayers = false;
     s.start = makeSave(pl, 0);
     if (!s.start) {
         failSolve(pl, "Autopilot couldn't save the game state in this level");
@@ -1442,6 +1491,12 @@ static void solveFrame(PlayLayer* pl) {
                 nextVariantOrFinish(pl, s);
             }
             else if (res == 2) {
+                int died = s.run.t;
+                if (repairCopy(pl, s, died)) {
+                    log::info("human-timing copy {} died at tick {}, putting back the moves near there ({} left)", s.variantTries,
+                        died, s.sweep.moved);
+                    break;
+                }
                 log::info("human-timing copy {} died at tick {}, skipping it", s.variantTries, s.run.t);
                 nextVariantOrFinish(pl, s);
             }
@@ -1718,10 +1773,17 @@ static void playbackDied(PlayLayer* pl) {
         return;
     }
     if (++g_play.baseFails >= 2) {
-        log::warn("the saved run doesn't replay here any more, solving again");
-        notify("Autopilot's run stopped working, solving again", false);
         g_haveRun = false;
         deleteRun();
+        if (++g_resolves > 1) {
+            // it was solved again and still doesn't play back: stop instead of going round forever
+            log::warn("the run doesn't play back the way it was solved, stopping");
+            notify("Autopilot's run doesn't play back in this level, so it stopped", false);
+            g_gaveUp = true;
+            return;
+        }
+        log::warn("the saved run doesn't replay here any more, solving again");
+        notify("Autopilot's run stopped working, solving again", false);
     }
 }
 
@@ -2212,6 +2274,7 @@ static void onLevelLoaded(PlayLayer* pl) {
     g_solver.reset();
     g_play = Play{};
     g_gaveUp = false;
+    g_resolves = 0;
     g_key = levelKey(pl);
     g_haveRun = S.saveRuns && loadRun();
     setupAssists(pl);
@@ -2220,7 +2283,6 @@ static void onLevelLoaded(PlayLayer* pl) {
 }
 
 static void onLevelExit() {
-    if (flagSet("respawn-testing")) setFlag("respawn-testing", false); // left mid-test, not a crash
     wantOthersPaused(false);
     leaveAssists();
     if (g_mode == Mode::Solving) endSolveUI();
@@ -2231,6 +2293,7 @@ static void onLevelExit() {
 static void toggle() {
     g_active = !g_active;
     g_gaveUp = false;
+    g_resolves = 0;
     auto pl = PlayLayer::get();
     if (!g_active) {
         if (g_mode == Mode::Solving) cancelSolve(pl);
@@ -2340,8 +2403,10 @@ class $modify(APGameLayer, GJBaseGameLayer) {
             ap::solveFrame(pl);
             return;
         }
-        if (ap::g_mode == ap::Mode::Playing && ap::g_active && !ap::g_run.lines.empty() && m_started &&
-            !m_playerDied && !m_levelEndAnimationStarted) {
+        // no wait for m_started here: right after a restart the game's own update would step the
+        // level a few ticks without the bot's inputs, and the run would be off by those ticks
+        if (ap::g_mode == ap::Mode::Playing && ap::g_active && !ap::g_run.lines.empty() && !m_playerDied &&
+            !m_levelEndAnimationStarted) {
             ap::playFrame(pl, dt);
             ap::afterFrame(pl);
             return;
