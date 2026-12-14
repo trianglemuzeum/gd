@@ -1,4 +1,4 @@
-# Autopilot 2.5 (Geometry Dash 2.2091, Geode 6)
+# Autopilot 2.6 (Geometry Dash 2.2091, Geode 6)
 
 A Geode mod with assists that make hard parts easier, plus an Autopilot that can play classic
 levels by itself.
@@ -112,5 +112,7 @@ To use a different pack, replace those files with your own WAV files named `down
   log if it keeps happening.
 - **Other mods:** while Autopilot runs, it switches off other mods' hooks on the game's physics
   (Click Between Frames, noclip, speed hacks, practice fixes) and switches them back on after.
-  Before solving, it checks that the game plays the same way twice. If it says it doesn't, turn
-  off the mods it names and try again.
+  Before solving, it checks that the game plays the same way twice, and tests each way of saving
+  and loading the game until it finds one that gives back exactly the same game. If none does, it
+  rewinds by restarting the level (slower, but always right). If it says the game doesn't play
+  the same way twice, turn off the mods it names and try again.
