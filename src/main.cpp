@@ -278,17 +278,28 @@ static int g_resetGen = 0; // counts the bot's restarts
 
 using SaveP = std::shared_ptr<Save>;
 
+// How saved states are made and loaded. The physics check tries each way on the level and keeps
+// the first one that gives back exactly the same game. "Practice" makes the checkpoint with
+// practice mode on, the way the game makes its own. "Respawn" loads it the way the game does in
+// practice mode: a restart that puts you back at the checkpoint, instead of loading it on top of
+// the level as it is.
+static bool g_createPractice = false;
+static bool g_loadRespawn = false;
+
 static SaveP makeSave(PlayLayer* pl, int tick) {
+    bool was = pl->m_isPracticeMode;
+    if (g_createPractice) pl->m_isPracticeMode = true;
     CheckpointObject* cp = pl->createCheckpoint();
-    if (!cp) {
-        bool was = pl->m_isPracticeMode;
+    if (!cp && !g_createPractice) {
         pl->m_isPracticeMode = true;
         cp = pl->createCheckpoint();
-        pl->m_isPracticeMode = was;
     }
+    pl->m_isPracticeMode = was;
     if (!cp) return nullptr;
     auto s = std::make_shared<Save>();
     s->cp = cp;
+    // keep it out of the game's own list of checkpoints
+    if (pl->m_checkpointArray && pl->m_checkpointArray->containsObject(cp)) pl->m_checkpointArray->removeObject(cp);
     s->seed = pl->m_randomSeed;
     s->held1 = pl->m_player1->m_holdingButtons;
     s->held2 = pl->m_player2->m_holdingButtons;
@@ -298,7 +309,17 @@ static SaveP makeSave(PlayLayer* pl, int tick) {
 }
 
 static void loadSave(PlayLayer* pl, Save const& s) {
-    pl->loadFromCheckpoint(s.cp.data());
+    if (g_loadRespawn && pl->m_checkpointArray) {
+        bool was = pl->m_isPracticeMode;
+        pl->m_isPracticeMode = true;
+        pl->m_checkpointArray->addObject(s.cp.data());
+        g_ourReset = true;
+        pl->resetLevel();
+        g_ourReset = false;
+        if (pl->m_checkpointArray->containsObject(s.cp.data())) pl->m_checkpointArray->removeObject(s.cp.data());
+        pl->m_isPracticeMode = was;
+    }
+    else pl->loadFromCheckpoint(s.cp.data());
     pl->m_randomSeed = s.seed;
     pl->m_player1->m_holdingButtons = s.held1;
     pl->m_player2->m_holdingButtons = s.held2;
@@ -573,6 +594,7 @@ struct Node {
     uint8_t opts[4]{};
     uint8_t count = 0;
     uint8_t next = 0;
+    bool optsReady = true; // false until the engine has been at this node once
     SaveP save;
 };
 
@@ -616,6 +638,20 @@ struct Solver {
     uint64_t stepsAtBest = 0;
     int checkStalls = 0;
     bool savesDieAtRestart = false; // saved states only work until the next restart
+    struct {
+        int node = -1; // the node a replay is bringing the engine to, across frames
+        int t = 0;
+    } restore;
+    struct {
+        int stage = 0;
+        int pattern = 0;
+        std::vector<TickState> a; // the reference run from a restart
+        size_t bestLen = 0;
+        int at = 0;
+        SaveP save;
+        std::vector<TickState> c;
+        int madeDiff = -1, loadDiff = -1;
+    } check;
     int verifyRounds = 0;
     int lastFailTick = -1000000;
     int backoff = 240;
@@ -689,62 +725,69 @@ static void noteProgress(PlayLayer* pl, Solver& s, int tick) {
 // Whether a saved state can be loaded: never when saves are off, and only until the next
 // restart when the game spoils them at a restart.
 static bool saveUsable(Solver const& s, SaveP const& sv) {
-    return sv && !s.exact && (!s.savesDieAtRestart || sv->gen == g_resetGen);
+    // tick 0 is reached by restarting, never by a save made at the very start
+    return sv && sv->tick > 0 && !s.exact && (!s.savesDieAtRestart || sv->gen == g_resetGen);
 }
 
-// Restart and replay the recorded inputs up to a tick.
-static void replayTo(PlayLayer* pl, Solver& s, int tick) {
-    botReset(pl);
-    for (int t = 0; t < tick; ++t) {
-        applyInput(pl, s.inputs[t]);
-        stepTick(pl);
-        ++s.steps;
-    }
-}
-
+// Start a search at a saved spot. The engine gets there the next time the search runs, by
+// loading a usable save or restarting and replaying, a little at a time so the game never
+// freezes.
 static void searchFrom(PlayLayer* pl, Solver& s, SaveP const& save, std::vector<uint8_t> prefix) {
+    (void)pl;
     s.phase = Phase::Search;
+    s.base = save;
     s.path.clear();
     s.seen.clear();
     s.inputs = std::move(prefix);
     s.inputs.resize(save->tick);
-    SaveP root = save;
-    if (saveUsable(s, save)) loadSave(pl, *save);
-    else {
-        replayTo(pl, s, save->tick);
-        if (!s.exact) {
-            if (auto fresh = makeSave(pl, save->tick)) root = fresh;
-        }
-    }
-    s.base = root;
     Node b;
     b.tick = save->tick;
-    b.save = root;
-    b.count = (uint8_t)makeOptions(pl, b.opts);
+    b.save = save;
+    b.optsReady = false;
     s.path.push_back(std::move(b));
-    s.engineNode = 0;
+    s.engineNode = -1;
+    s.restore.node = -1;
     s.bestTick = save->tick;
     s.stepsAtBest = s.steps;
 }
 
-// Bring the engine to the state of path node k: load the nearest usable saved state at or
-// before it, then replay the recorded inputs. With none, restart and replay from the start.
-static void restoreNode(PlayLayer* pl, Solver& s, int k) {
+// Bring the engine to path node k: load the nearest usable saved state at or before it, or
+// restart, then replay the recorded inputs (continueRestore does the replay).
+static void beginRestore(PlayLayer* pl, Solver& s, int k) {
     int j = k;
     while (j >= 0 && !saveUsable(s, s.path[j].save)) --j;
-    int from = 0;
     if (j >= 0) {
         loadSave(pl, *s.path[j].save);
-        from = s.path[j].tick;
+        s.restore.t = s.path[j].tick;
     }
-    else botReset(pl);
-    for (int t = from; t < s.path[k].tick; ++t) {
-        applyInput(pl, s.inputs[t]);
+    else {
+        botReset(pl);
+        s.restore.t = 0;
+    }
+    s.restore.node = k;
+}
+
+// Replays toward the node beginRestore picked. False when the frame's time ran out first; it
+// carries on from there next frame.
+static bool continueRestore(PlayLayer* pl, Solver& s, Clock::time_point deadline) {
+    int k = s.restore.node;
+    int to = s.path[k].tick;
+    bool replayed = s.restore.t < to;
+    while (s.restore.t < to) {
+        if ((s.restore.t & 127) == 0 && Clock::now() >= deadline) return false;
+        applyInput(pl, s.inputs[s.restore.t]);
         stepTick(pl);
         ++s.steps;
+        ++s.restore.t;
     }
-    if (j != k && !g_died && !s.exact) s.path[k].save = makeSave(pl, s.path[k].tick);
+    s.restore.node = -1;
+    if (replayed && to > 0 && !g_died && !s.exact) s.path[k].save = makeSave(pl, to);
+    if (!s.path[k].optsReady) {
+        s.path[k].count = (uint8_t)makeOptions(pl, s.path[k].opts);
+        s.path[k].optsReady = true;
+    }
     s.engineNode = k;
+    return true;
 }
 
 // Keep saved states dense near the head of the search and sparse further back.
@@ -832,13 +875,17 @@ static void searchSlice(PlayLayer* pl, Solver& s, Clock::time_point deadline) {
             return;
         }
         int k = (int)s.path.size() - 1;
-        if (s.path[k].next >= s.path[k].count) {
+        if (s.path[k].optsReady && s.path[k].next >= s.path[k].count) {
             s.path.pop_back();
             if (s.engineNode >= k) s.engineNode = -1;
             continue;
         }
+        if (s.engineNode != k) {
+            if (s.restore.node != k) beginRestore(pl, s, k);
+            if (!continueRestore(pl, s, deadline)) return;
+            continue;
+        }
         uint8_t o = s.path[k].opts[s.path[k].next++];
-        if (s.engineNode != k) restoreNode(pl, s, k);
         int t0 = s.path[k].tick;
         s.inputs.resize(t0);
         bool dead = false, fin = false, stalled = false;
@@ -927,32 +974,35 @@ static void verifyFailed(PlayLayer* pl, Solver& s, int d) {
 }
 
 // ---------------------------------------------------------------------------- physics check
-// Before solving, a quick check that the game plays the same way twice. Two runs from a restart
-// must match tick for tick, or nothing the solver finds would work for real. Saved states are
-// used the way the solver uses them: one made right after a restart and one made mid-run, each
-// loaded again after another restart, must give the same game as playing straight through, or
-// the solver rewinds by restarting instead. Skipping object culling must not change anything,
-// or fast search stays off.
+// Before solving, the bot checks how far it can trust the game, one short run per frame so the
+// game never freezes. A run from a restart is the ground truth: two of them must match tick
+// for tick, or nothing the solver finds would work for real. Then it tries each way of making
+// and loading saved states (see makeSave) on a save made mid-run: playing on after making it,
+// loading it, and loading it after another restart must all give the same game as the run from
+// the restart. The first way that passes is used; if none does, the solver rewinds by
+// restarting. Skipping object culling must also give the same run, or fast search stays off.
 
 constexpr int kCheckTicks = 720;
 constexpr int kCheckSaveAt = 120;
+constexpr int kCheckPatterns = 3;
+constexpr int kCheckWays = 4; // {normal, practice} make x {direct, respawn} load
 
-static uint8_t checkInput(int t) {
-    return (t % 48) < 10 ? 1 : 0;
+static uint8_t checkInput(int pattern, int t) {
+    switch (pattern) {
+        case 0: return (t % 48) < 10 ? 1 : 0; // short jumps
+        case 1: return 0;                      // nothing
+        default: return 1;                     // holding
+    }
 }
 
-struct CheckRun {
-    std::vector<TickState> states;
-};
-
-// Plays the check pattern from tick `from` for up to n ticks, stopping at a death or the end.
+// Plays a check pattern from tick `from` for up to n ticks, stopping at a death or the end.
 // False if the game didn't step.
-static bool checkPlay(PlayLayer* pl, Solver& s, int from, int n, CheckRun& out) {
+static bool checkPlay(PlayLayer* pl, Solver& s, int pattern, int from, int n, std::vector<TickState>& out) {
     for (int t = from; t < from + n; ++t) {
-        applyInput(pl, checkInput(t));
+        applyInput(pl, checkInput(pattern, t));
         if (!stepTick(pl)) return false;
         ++s.steps;
-        out.states.push_back(tickState(pl));
+        out.push_back(tickState(pl));
         if (g_died || g_finished) break;
     }
     return true;
@@ -968,81 +1018,168 @@ static int firstDifference(std::vector<TickState> const& a, size_t aFrom, std::v
     return -1;
 }
 
-// False when the game didn't step and the check has to try again next frame.
-static bool physicsCheck(PlayLayer* pl, Solver& s) {
-    CheckRun a, b;
-    botReset(pl);
-    if (!checkPlay(pl, s, 0, kCheckTicks, a)) return false;
-    botReset(pl);
-    if (!checkPlay(pl, s, 0, kCheckTicks, b)) return false;
-    int restartDiff = firstDifference(a.states, 0, b.states);
+// What differs at index i, for the log.
+static std::string describeDifference(std::vector<TickState> const& a, size_t aFrom, std::vector<TickState> const& b, int i) {
+    size_t ia = aFrom + (size_t)i;
+    if (ia >= a.size() || (size_t)i >= b.size()) return "one run ended before the other";
+    auto const& u = a[ia].a;
+    auto const& v = b[(size_t)i].a;
+    return fmt::format("x {:.3f} vs {:.3f}, y {:.3f} vs {:.3f}, y speed {:.3f} vs {:.3f}, flags {:x} vs {:x}",
+        u.x, v.x, u.y, v.y, u.vy, v.vy, u.bits, v.bits);
+}
 
-    auto worst = [](int x, int y) { return x < 0 ? y : y < 0 ? x : std::min(x, y); };
-    auto shift = [](int diff, int by) { return diff < 0 ? -1 : diff + by; };
-    int at = std::min<int>(kCheckSaveAt, (int)a.states.size() / 2);
-    int madeDiff = -1, loadDiff = -1, restartLoadDiff = -1, fastDiff = -1;
-    bool savesTested = false;
-    if (restartDiff < 0 && at >= 10) {
-        CheckRun c0, f0, d0, pre, c, f, e, d;
-        // a save made right after a restart, like the solver's starting point
-        botReset(pl);
-        auto save0 = makeSave(pl, 0);
-        if (save0) {
-            if (!checkPlay(pl, s, 0, kCheckTicks, c0)) return false;
-            loadSave(pl, *save0);
-            if (!checkPlay(pl, s, 0, kCheckTicks, f0)) return false;
-            botReset(pl);
-            loadSave(pl, *save0);
-            if (!checkPlay(pl, s, 0, kCheckTicks, d0)) return false;
-        }
-        // a save made mid-run: played on, loaded again, loaded with culling skipped, and loaded
-        // after a restart
-        botReset(pl);
-        if (!checkPlay(pl, s, 0, at, pre)) return false;
-        auto save = makeSave(pl, at);
-        if (save0 && save) {
-            if (!checkPlay(pl, s, at, kCheckTicks - at, c)) return false;
-            loadSave(pl, *save);
-            if (!checkPlay(pl, s, at, kCheckTicks - at, f)) return false;
-            loadSave(pl, *save);
-            g_skipVisibility = true;
-            bool stepped = checkPlay(pl, s, at, kCheckTicks - at, e);
-            g_skipVisibility = false;
-            if (!stepped) return false;
-            botReset(pl);
-            loadSave(pl, *save);
-            if (!checkPlay(pl, s, at, kCheckTicks - at, d)) return false;
-            savesTested = true;
-            madeDiff = worst(firstDifference(a.states, 0, c0.states), shift(firstDifference(a.states, (size_t)at, c.states), at));
-            loadDiff = worst(firstDifference(a.states, 0, f0.states), shift(firstDifference(a.states, (size_t)at, f.states), at));
-            restartLoadDiff = worst(firstDifference(a.states, 0, d0.states), shift(firstDifference(a.states, (size_t)at, d.states), at));
-            fastDiff = shift(firstDifference(f.states, 0, e.states), at);
-        }
+static void finishCheck(PlayLayer* pl, Solver& s) {
+    searchFrom(pl, s, s.start, {});
+}
+
+// The respawn way restarts the level in practice mode, which the game may not expect. A flag
+// file is kept while it's being tried: if the game ever goes down during that test, the flag is
+// still there next time and the respawn way is never tried again.
+static std::filesystem::path flagFile(char const* name) {
+    return std::filesystem::path(Mod::get()->getSaveDir().native()) / name;
+}
+
+static bool flagSet(char const* name) {
+    std::error_code ec;
+    return std::filesystem::exists(flagFile(name), ec);
+}
+
+static void setFlag(char const* name, bool on) {
+    std::error_code ec;
+    if (on) std::ofstream(flagFile(name)) << "1";
+    else std::filesystem::remove(flagFile(name), ec);
+}
+
+static void checkRespawnFlag() {
+    if (flagSet("respawn-testing")) {
+        setFlag("respawn-testing", false);
+        setFlag("respawn-off", true);
+        log::warn("the game went down while testing respawn loads last time, so they're off for good");
     }
-    auto verdict = [&](int diff) {
-        if (!savesTested) return std::string("not tested");
-        return diff < 0 ? std::string("same") : fmt::format("differ from tick {}", diff);
+}
+
+// One stage of the check. False when the game didn't step and the stage has to run again.
+static bool physicsCheck(PlayLayer* pl, Solver& s) {
+    auto& c = s.check;
+    auto tail = [&](int diff) { return diff < 0 ? -1 : diff + c.at; };
+    auto verdict = [&](int diff, std::vector<TickState> const& other, size_t from) {
+        return diff < 0 ? std::string("same")
+                        : fmt::format("differ from tick {} ({})", diff + (int)from, describeDifference(c.a, from, other, diff));
     };
-    log::info("physics check: restarts {}, making a save {}, loading a save {}, loading after a restart {}, fast search {}",
-        restartDiff < 0 ? std::string("same") : fmt::format("differ from tick {}", restartDiff), verdict(madeDiff),
-        verdict(loadDiff), verdict(restartLoadDiff), verdict(fastDiff));
-    if (restartDiff >= 0) {
-        auto names = gameplayModNames();
-        failSolve(pl, names.empty()
-            ? std::string("Autopilot can't solve this level: it doesn't play the same way twice")
-            : fmt::format("Autopilot can't solve this: the game doesn't play the same way twice. Try turning off: {}", names));
+    // stages 0-2: pick the check pattern that survives longest
+    if (c.stage < kCheckPatterns) {
+        std::vector<TickState> run;
+        botReset(pl);
+        if (!checkPlay(pl, s, c.stage, 0, kCheckTicks, run)) return false;
+        if (run.size() > c.bestLen) {
+            c.bestLen = run.size();
+            c.pattern = c.stage;
+            c.a = std::move(run);
+        }
+        ++c.stage;
         return true;
     }
-    if (!savesTested || madeDiff >= 0 || loadDiff >= 0) {
+    // stage 3: restarts must repeat
+    if (c.stage == kCheckPatterns) {
+        std::vector<TickState> b;
+        botReset(pl);
+        if (!checkPlay(pl, s, c.pattern, 0, kCheckTicks, b)) return false;
+        int diff = firstDifference(c.a, 0, b);
+        log::info("physics check: restarts {}", verdict(diff, b, 0));
+        if (diff >= 0) {
+            auto names = gameplayModNames();
+            failSolve(pl, names.empty()
+                ? std::string("Autopilot can't solve this level: it doesn't play the same way twice")
+                : fmt::format("Autopilot can't solve this: the game doesn't play the same way twice. Try turning off: {}", names));
+            return true;
+        }
+        ++c.stage;
+        return true;
+    }
+    // stage 4: skipping object culling
+    if (c.stage == kCheckPatterns + 1) {
+        std::vector<TickState> e;
+        botReset(pl);
+        g_skipVisibility = true;
+        bool stepped = checkPlay(pl, s, c.pattern, 0, kCheckTicks, e);
+        g_skipVisibility = false;
+        if (!stepped) return false;
+        int diff = firstDifference(c.a, 0, e);
+        s.fast = diff < 0;
+        log::info("physics check: fast search {}", verdict(diff, e, 0));
+        c.at = std::min<int>(kCheckSaveAt, (int)c.a.size() / 2);
+        if (c.at < 10) {
+            s.exact = true;
+            log::info("physics check: the level ends the check too early to test saved states, rewinding by restarting");
+            finishCheck(pl, s);
+            return true;
+        }
+        ++c.stage;
+        return true;
+    }
+    // then three stages per way of making and loading saves
+    int k = c.stage - (kCheckPatterns + 2);
+    int way = k / 3;
+    int part = k % 3;
+    if (way >= kCheckWays) {
+        g_createPractice = false;
+        g_loadRespawn = false;
         s.exact = true;
-        log::info("saved states don't restore the game exactly here, rewinding by restarting instead (slower)");
+        log::info("physics check: no way of loading saved states gives the same game, rewinding by restarting instead (slower)");
+        finishCheck(pl, s);
+        return true;
     }
-    else if (restartLoadDiff >= 0) {
-        s.savesDieAtRestart = true;
-        log::info("saved states stop working after a restart here, so they're remade after each one");
+    g_createPractice = way >= 2;
+    g_loadRespawn = way % 2 == 1;
+    auto wayName = fmt::format("{} make, {} load", g_createPractice ? "practice" : "normal", g_loadRespawn ? "respawn" : "direct");
+    auto nextWay = [&] {
+        if (g_loadRespawn) setFlag("respawn-testing", false);
+        c.stage = kCheckPatterns + 2 + (way + 1) * 3;
+    };
+    if (g_loadRespawn && (!pl->m_checkpointArray || flagSet("respawn-off"))) {
+        nextWay();
+        return true;
     }
-    if (!savesTested || fastDiff >= 0) s.fast = false;
-    searchFrom(pl, s, s.start, {});
+    if (part == 0) {
+        if (g_loadRespawn) setFlag("respawn-testing", true);
+        std::vector<TickState> pre;
+        botReset(pl);
+        if (!checkPlay(pl, s, c.pattern, 0, c.at, pre)) return false;
+        c.save = makeSave(pl, c.at);
+        if (!c.save) {
+            log::info("physics check, saves ({}): couldn't make one", wayName);
+            nextWay();
+            return true;
+        }
+        c.c.clear();
+        if (!checkPlay(pl, s, c.pattern, c.at, kCheckTicks - c.at, c.c)) return false;
+        c.madeDiff = firstDifference(c.a, (size_t)c.at, c.c);
+        ++c.stage;
+        return true;
+    }
+    if (part == 1) {
+        std::vector<TickState> f;
+        loadSave(pl, *c.save);
+        if (!checkPlay(pl, s, c.pattern, c.at, kCheckTicks - c.at, f)) return false;
+        c.loadDiff = firstDifference(c.a, (size_t)c.at, f);
+        log::info("physics check, saves ({}): making one {}, loading one {}", wayName,
+            verdict(c.madeDiff, c.c, (size_t)c.at), verdict(c.loadDiff, f, (size_t)c.at));
+        if (c.madeDiff >= 0 || c.loadDiff >= 0) nextWay();
+        else ++c.stage;
+        return true;
+    }
+    std::vector<TickState> d;
+    botReset(pl);
+    loadSave(pl, *c.save);
+    if (!checkPlay(pl, s, c.pattern, c.at, kCheckTicks - c.at, d)) return false;
+    int diff = firstDifference(c.a, (size_t)c.at, d);
+    log::info("physics check, saves ({}): loading one after a restart {}", wayName, verdict(diff, d, (size_t)c.at));
+    if (g_loadRespawn) setFlag("respawn-testing", false);
+    s.savesDieAtRestart = diff >= 0;
+    log::info("using saved states ({}){}", wayName, s.savesDieAtRestart ? ", remade after each restart" : "");
+    c.save.reset();
+    (void)tail;
+    finishCheck(pl, s);
     return true;
 }
 
@@ -1189,6 +1326,9 @@ static void beginSolve(PlayLayer* pl) {
     g_run = Run{};
     g_run.seed = pl->m_randomSeed;
     normalizeAfterReset(pl);
+    g_createPractice = false;
+    g_loadRespawn = false;
+    checkRespawnFlag();
     s.start = makeSave(pl, 0);
     if (!s.start) {
         failSolve(pl, "Autopilot couldn't save the game state in this level");
@@ -1239,7 +1379,7 @@ static void updateOverlay(Solver& s) {
     std::string text;
     switch (s.phase) {
         case Phase::Check:
-            text = "Checking that the game plays the same way twice";
+            text = fmt::format("Checking the game ({})", s.check.stage + 1);
             break;
         case Phase::Search:
             text = fmt::format("Searching: {:.0f}%   furthest {:.0f}%   {}:{:02}", s.curPct, s.bestPct, secs / 60, secs % 60);
@@ -1267,7 +1407,9 @@ static void solveFrame(PlayLayer* pl) {
     switch (s.phase) {
         case Phase::Check:
             if (!physicsCheck(pl, s) && ++s.checkStalls > 30) {
-                log::info("physics check skipped: the game wouldn't step");
+                log::info("physics check skipped: the game wouldn't step, rewinding by restarting to be safe");
+                s.exact = true;
+                s.fast = false;
                 searchFrom(pl, s, s.start, {});
             }
             break;
@@ -2078,6 +2220,7 @@ static void onLevelLoaded(PlayLayer* pl) {
 }
 
 static void onLevelExit() {
+    if (flagSet("respawn-testing")) setFlag("respawn-testing", false); // left mid-test, not a crash
     wantOthersPaused(false);
     leaveAssists();
     if (g_mode == Mode::Solving) endSolveUI();
