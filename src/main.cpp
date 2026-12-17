@@ -71,7 +71,8 @@ struct Settings {
     double slowSpeed = 0.5;
     bool showHitboxes = false;
     bool hitboxesOnDeath = false;
-    bool waveSpam = true;
+    int waveStyle = 1; // 0 off, 1 60fps snap, 2 even spam
+    int snapFps = 60;
     int waveSpamCps = 25;
     bool shipSpam = true;
     int leniency = 6;
@@ -103,7 +104,9 @@ static void loadSettings() {
     S.slowSpeed = std::clamp(mod->getSettingValue<double>("slowmo-speed"), 0.05, 1.0);
     S.showHitboxes = mod->getSettingValue<bool>("show-hitboxes");
     S.hitboxesOnDeath = mod->getSettingValue<bool>("hitboxes-on-death");
-    S.waveSpam = mod->getSettingValue<bool>("wave-spam-assist");
+    auto waveStyle = mod->getSettingValue<std::string>("wave-assist");
+    S.waveStyle = waveStyle == "Off" ? 0 : waveStyle == "Even spam" ? 2 : 1;
+    S.snapFps = std::clamp((int)mod->getSettingValue<int64_t>("wave-snap-fps"), 30, 120);
     S.waveSpamCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-spam-cps"), 6, 60);
     S.shipSpam = mod->getSettingValue<bool>("ship-spam-assist");
     S.leniency = std::clamp((int)mod->getSettingValue<int64_t>("click-leniency"), 0, 12);
@@ -1845,6 +1848,10 @@ struct Assists {
     int spamPhase = 0;
     int spamHold = 0;
     float spamCarry = 0.f;
+    // 60fps wave
+    bool snapActive = false;
+    bool snapOn = false;  // what the wave is getting
+    int snapChanges = 0;  // times your button changed since the last frame edge
     // click leniency, per player
     int pressTick[2] = { 0, 0 };
     int releaseTick[2] = { 0, 0 };
@@ -1961,7 +1968,7 @@ static void waveSpamStep(PlayLayer* pl) {
     while (!A.presses.empty() && A.tick - A.presses.front() > 84) A.presses.pop_front();
     auto p1 = pl->m_player1;
     int mode = p1->m_isDart ? 2 : 0;
-    bool enabled = mode == 2 && S.waveSpam;
+    bool enabled = mode == 2 && S.waveStyle == 2;
     bool usable = enabled && userPlaying() && !A.straightHeld && !twoPlayer(pl);
     if (!usable || (A.spamActive && mode != A.spamMode)) {
         stopWaveSpam(pl);
@@ -1997,6 +2004,42 @@ static void waveSpamStep(PlayLayer* pl) {
     A.spamPhase = (A.spamPhase + 1) % period;
     setButton(pl->m_player1, hold);
     if (dualOn(pl)) setButton(pl->m_player2, hold);
+}
+
+// 60fps wave: in wave, your clicks only reach the game on the edges of a 60fps frame (every 4th
+// tick), the way they do when the game runs at 60fps. Everything still moves and draws at your real
+// fps; only the timing of your clicks is snapped, which evens out the zig-zags when you spam.
+static int snapTicks() {
+    return std::clamp((int)std::lround(240.0 / S.snapFps), 2, 8);
+}
+
+static void stopWaveSnap(PlayLayer* pl) {
+    if (!A.snapActive) return;
+    A.snapActive = false;
+    setButton(pl->m_player1, A.userHeld[0]);
+    if (dualOn(pl)) setButton(pl->m_player2, A.userHeld[1]);
+}
+
+static void waveSnapStep(PlayLayer* pl) {
+    bool usable = S.waveStyle == 1 && userPlaying() && !A.straightHeld && !twoPlayer(pl) && pl->m_player1->m_isDart;
+    if (!usable) {
+        stopWaveSnap(pl);
+        return;
+    }
+    if (!A.snapActive) {
+        A.snapActive = true;
+        A.snapOn = isHolding(pl->m_player1);
+        A.snapChanges = 0;
+    }
+    if (A.tick % snapTicks() == 0) {
+        bool want = A.userHeld[0];
+        // a click (or a let-go) shorter than one frame still counts, for one frame
+        if (want == A.snapOn && A.snapChanges >= 2) want = !A.snapOn;
+        A.snapOn = want;
+        A.snapChanges = 0;
+    }
+    setButton(pl->m_player1, A.snapOn);
+    if (dualOn(pl)) setButton(pl->m_player2, A.snapOn);
 }
 
 // Ship spam assist (light): while you spam in ship, what the ship gets is half your button right
@@ -2190,6 +2233,7 @@ static void updateStatus() {
     if (A.slowmo) t += fmt::format("  |  Speed {:.2f}x", S.slowSpeed);
     if (A.straightHeld) t += "  |  Straight fly";
     if (A.spamActive) t += "  |  Wave assist";
+    if (A.snapActive) t += fmt::format("  |  {}fps wave", S.snapFps);
     if (A.shipAssist) t += "  |  Ship assist";
     if (A.frozen) t += "  |  FROZEN (step key moves 1 tick)";
     if (t != A.lastStatus) {
@@ -2211,6 +2255,8 @@ static void setupAssists(PlayLayer* pl) {
     A.userHeld[0] = A.userHeld[1] = false;
     A.presses.clear();
     A.spamActive = false;
+    A.snapActive = false;
+    A.snapChanges = 0;
     A.pressUsed[0] = A.pressUsed[1] = true;
     A.letGoAt[0] = A.letGoAt[1] = 0;
     A.drewHitboxes = false;
@@ -2253,7 +2299,7 @@ static bool blocksUserInput(GJBaseGameLayer* gl) {
     if (!pl || static_cast<GJBaseGameLayer*>(pl) != gl) return false;
     if (g_mode == Mode::Solving) return true;
     if (g_mode == Mode::Idle && A.straightHeld && anyFlying(pl)) return true;
-    if (g_mode == Mode::Idle && (A.spamActive || A.shipAssist)) return true;
+    if (g_mode == Mode::Idle && (A.spamActive || A.shipAssist || A.snapActive)) return true;
     return g_active && S.blockClicks && g_mode == Mode::Playing;
 }
 
@@ -2431,6 +2477,7 @@ class $modify(APGameLayer, GJBaseGameLayer) {
             if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
                 ap::straightFlyStep(pl);
                 ap::waveSpamStep(pl);
+                ap::waveSnapStep(pl);
                 ap::shipSpamStep(pl);
                 ap::leniencyStep(pl);
             }
@@ -2446,6 +2493,7 @@ class $modify(APGameLayer, GJBaseGameLayer) {
                 ap::playClick(down);
             }
             if ((!split || isPlayer1) && down && !ap::A.userHeld[0]) ap::notePress();
+            if ((!split || isPlayer1) && down != ap::A.userHeld[0]) ++ap::A.snapChanges;
             if (pl && !split && down) {
                 if (!ap::A.userHeld[0]) ap::noteLenientPress(pl, 0);
                 if (!ap::A.userHeld[1]) ap::noteLenientPress(pl, 1);
