@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.7.0",
+	"version": "v2.8.0",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
@@ -29,16 +29,25 @@
 			"default": "Q",
 			"category": "gameplay"
 		},
-		"wave-spam-assist": {
-			"type": "bool",
-			"name": "Wave spam assist",
-			"description": "When you spam in wave, the zig-zag is evened out and sped up: the wave still drifts the way you steer it, but straighter. Turns itself off as soon as you stop spamming.",
-			"default": true
+		"wave-assist": {
+			"type": "string",
+			"name": "Wave assist",
+			"description": "<cy>60fps snap</c>: in wave, your clicks land on the edges of a 60fps frame, like playing at 60fps, which makes spam zig-zags even and straight. The game still runs and looks smooth at your real fps.\n<cy>Even spam</c>: when you spam, your zig-zag is replaced by an even, faster one that drifts the same way.\n<cy>Off</c>: wave gets your clicks as they are.",
+			"default": "60fps snap",
+			"one-of": ["60fps snap", "Even spam", "Off"]
+		},
+		"wave-snap-fps": {
+			"type": "int",
+			"name": "Wave snap feel (fps)",
+			"description": "Which fps the 60fps snap feels like. Lower snaps harder (bigger, more even zig-zags), higher is closer to your normal clicks. The game runs 240 ticks a second, so 60 means every 4th tick.",
+			"default": 60,
+			"min": 30,
+			"max": 120
 		},
 		"wave-spam-cps": {
 			"type": "int",
-			"name": "Wave spam speed (clicks per second)",
-			"description": "How fast the evened-out zig-zag goes. Higher is straighter. Most people spam at about 8 to 14.",
+			"name": "Even spam speed (clicks per second)",
+			"description": "For the Even spam style only: how fast the evened-out zig-zag goes. Higher is straighter. Most people spam at about 8 to 14.",
 			"default": 25,
 			"min": 6,
 			"max": 60
