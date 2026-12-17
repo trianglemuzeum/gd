@@ -5,9 +5,9 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.8.0",
+	"version": "v2.9.0",
 	"developer": "You",
-	"description": "Autopilot plus assists: straight fly, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
+	"description": "Autopilot plus assists: straight fly, 4x ship feel, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
 		"menu-key": {
 			"type": "keybind",
@@ -51,6 +51,13 @@
 			"default": 25,
 			"min": 6,
 			"max": 60
+		},
+		"ship-feel": {
+			"type": "string",
+			"name": "Ship feels like speed",
+			"description": "The ship moves up and down as if the level were at this speed: over the same distance it rises and falls the way it would at that speed, so straight flying is easier and you get more time to correct. Heights stay the same and the level and music are untouched. It does nothing when the level is already that fast.\nThe catch: steep ship parts at slow speeds can't climb or drop as steeply. Set it to <cy>Off</c> if a part needs that.",
+			"default": "4x",
+			"one-of": ["Off", "2x", "3x", "4x"]
 		},
 		"ship-spam-assist": {
 			"type": "bool",
