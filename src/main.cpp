@@ -73,6 +73,7 @@ struct Settings {
     bool hitboxesOnDeath = false;
     int waveStyle = 1; // 0 off, 1 60fps snap, 2 even spam
     int snapFps = 60;
+    int shipFeel = 4; // 0 off, else feels like 2x, 3x or 4x speed
     int waveSpamCps = 25;
     bool shipSpam = true;
     int leniency = 6;
@@ -107,6 +108,8 @@ static void loadSettings() {
     auto waveStyle = mod->getSettingValue<std::string>("wave-assist");
     S.waveStyle = waveStyle == "Off" ? 0 : waveStyle == "Even spam" ? 2 : 1;
     S.snapFps = std::clamp((int)mod->getSettingValue<int64_t>("wave-snap-fps"), 30, 120);
+    auto shipFeel = mod->getSettingValue<std::string>("ship-feel");
+    S.shipFeel = shipFeel == "2x" ? 2 : shipFeel == "3x" ? 3 : shipFeel == "4x" ? 4 : 0;
     S.waveSpamCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-spam-cps"), 6, 60);
     S.shipSpam = mod->getSettingValue<bool>("ship-spam-assist");
     S.leniency = std::clamp((int)mod->getSettingValue<int64_t>("click-leniency"), 0, 12);
@@ -1852,6 +1855,9 @@ struct Assists {
     bool snapActive = false;
     bool snapOn = false;  // what the wave is getting
     int snapChanges = 0;  // times your button changed since the last frame edge
+    // 4x ship
+    bool feelActive = false;
+    bool feelLogged = false;
     // click leniency, per player
     int pressTick[2] = { 0, 0 };
     int releaseTick[2] = { 0, 0 };
@@ -2040,6 +2046,82 @@ static void waveSnapStep(PlayLayer* pl) {
     }
     setButton(pl->m_player1, A.snapOn);
     if (dualOn(pl)) setButton(pl->m_player2, A.snapOn);
+}
+
+// 4x ship: the ship's up-and-down movement runs slower by (level speed / chosen speed), so over
+// the same distance it rises and falls the way it would at that speed: same heights, gentler
+// slopes, and more time to correct. Left and right are untouched, so the level and music line up.
+struct ShipFeel {
+    bool on[2] = { false, false };
+    float x[2] = {}, y[2] = {};
+    double vy[2] = {};
+    bool upsideDown[2] = {};
+};
+
+// The game's speeds in units per second, by the player's speed value.
+static double unitsPerSecond(float speed) {
+    static constexpr std::pair<float, double> kSpeeds[] = {
+        { 0.7f, 251.16 }, { 0.9f, 311.58 }, { 1.1f, 387.42 }, { 1.3f, 468.0 }, { 1.6f, 576.0 },
+    };
+    for (auto const& [value, ups] : kSpeeds) {
+        if (std::abs(speed - value) < 0.05f) return ups;
+    }
+    return speed * 360.0;
+}
+
+static double feelUnitsPerSecond() {
+    switch (S.shipFeel) {
+        case 2: return 387.42;
+        case 3: return 468.0;
+        case 4: return 576.0;
+        default: return 0.0;
+    }
+}
+
+static bool shipFeelPlayer(PlayerObject* p) {
+    return p && p->m_isShip && !p->m_isOnGround && !p->m_isOnSlope;
+}
+
+static void shipFeelBefore(PlayLayer* pl, ShipFeel& f) {
+    if (!S.shipFeel || !userPlaying() || pl->m_isPlatformer || pl->m_playerDied) return;
+    PlayerObject* ps[2] = { pl->m_player1, pl->m_player2 };
+    int count = dualOn(pl) ? 2 : 1;
+    for (int i = 0; i < count; ++i) {
+        auto p = ps[i];
+        if (!shipFeelPlayer(p)) continue;
+        auto pos = p->getPosition();
+        f.on[i] = true;
+        f.x[i] = pos.x;
+        f.y[i] = pos.y;
+        f.vy[i] = p->m_yVelocity;
+        f.upsideDown[i] = p->m_isUpsideDown;
+    }
+}
+
+static void shipFeelAfter(PlayLayer* pl, ShipFeel const& f) {
+    bool applied = false;
+    PlayerObject* ps[2] = { pl->m_player1, pl->m_player2 };
+    for (int i = 0; i < 2; ++i) {
+        auto p = ps[i];
+        if (!f.on[i] || pl->m_playerDied || !shipFeelPlayer(p) || p->m_isUpsideDown != f.upsideDown[i]) continue;
+        // touching a block above or below: leave it to the game's own collision
+        if (p->m_collidedTopMinY != 0.0 || p->m_collidedBottomMaxY != 0.0) continue;
+        auto pos = p->getPosition();
+        float dy = pos.y - f.y[i];
+        if (std::abs(dy) > 16.f || std::abs(pos.x - f.x[i]) > 16.f) continue; // a teleport or respawn
+        double k = unitsPerSecond(p->m_playerSpeed) / feelUnitsPerSecond();
+        if (k >= 0.999) continue; // already that fast
+        float y = f.y[i] + (float)(dy * k);
+        p->m_yVelocity = f.vy[i] + (p->m_yVelocity - f.vy[i]) * k;
+        p->m_position.y = y;
+        p->setPosition({ pos.x, y });
+        applied = true;
+        if (!A.feelLogged) {
+            A.feelLogged = true;
+            log::info("{}x ship: the ship's up and down runs at {:.2f} of normal here", S.shipFeel, k);
+        }
+    }
+    A.feelActive = applied;
 }
 
 // Ship spam assist (light): while you spam in ship, what the ship gets is half your button right
@@ -2234,6 +2316,7 @@ static void updateStatus() {
     if (A.straightHeld) t += "  |  Straight fly";
     if (A.spamActive) t += "  |  Wave assist";
     if (A.snapActive) t += fmt::format("  |  {}fps wave", S.snapFps);
+    if (A.feelActive && userPlaying()) t += fmt::format("  |  {}x ship", S.shipFeel);
     if (A.shipAssist) t += "  |  Ship assist";
     if (A.frozen) t += "  |  FROZEN (step key moves 1 tick)";
     if (t != A.lastStatus) {
@@ -2257,6 +2340,8 @@ static void setupAssists(PlayLayer* pl) {
     A.spamActive = false;
     A.snapActive = false;
     A.snapChanges = 0;
+    A.feelActive = false;
+    A.feelLogged = false;
     A.pressUsed[0] = A.pressUsed[1] = true;
     A.letGoAt[0] = A.letGoAt[1] = 0;
     A.drewHitboxes = false;
@@ -2472,17 +2557,19 @@ class $modify(APGameLayer, GJBaseGameLayer) {
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         ++ap::g_stepCalls;
-        if (!isHalfTick) {
-            auto pl = PlayLayer::get();
-            if (pl && static_cast<GJBaseGameLayer*>(pl) == this) {
-                ap::straightFlyStep(pl);
-                ap::waveSpamStep(pl);
-                ap::waveSnapStep(pl);
-                ap::shipSpamStep(pl);
-                ap::leniencyStep(pl);
-            }
+        auto pl = PlayLayer::get();
+        bool mine = pl && static_cast<GJBaseGameLayer*>(pl) == this;
+        if (mine && !isHalfTick) {
+            ap::straightFlyStep(pl);
+            ap::waveSpamStep(pl);
+            ap::waveSnapStep(pl);
+            ap::shipSpamStep(pl);
+            ap::leniencyStep(pl);
         }
+        ap::ShipFeel feel;
+        if (mine) ap::shipFeelBefore(pl, feel);
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        if (mine) ap::shipFeelAfter(pl, feel);
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
