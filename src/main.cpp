@@ -13,6 +13,10 @@
 // replay does what the check did.
 
 #include <Geode/Geode.hpp>
+#if defined(GEODE_IS_WINDOWS)
+// just the one Windows call needed (no <Windows.h>, so none of its macros)
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
+#endif
 #include <Geode/fmod/fmod.hpp>
 #include <Geode/loader/SettingV3.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -1871,6 +1875,7 @@ struct WaveControl {
     float carry = 0.f;           // leftover part of a tick, so even zig-zags stay even
     float steer = 0.f;           // the angle you're steering, in steps of an eighth
     int intentRun = 0;           // how long the last hold or let-go on purpose lasted
+    float zigLen = 0.f, zagLen = 0.f; // the planned lengths of the current zig and zag
     bool follow = false;         // just after a hold or let-go: follow your button until you click again
     bool followUser = false;     // what your button was when that started
     int toothLen = 0;            // length of the current zig or zag
@@ -2238,7 +2243,6 @@ static void waveControlStep(PlayLayer* pl) {
     else {
         if (w.intent != 0) {
             // back to clicking: start a fresh line here, flat until your clicks say otherwise
-            bool afterTurn = w.intent != 2; // 2: the wave part just started
             w.intent = 0;
             w.aimY = y;
             w.toothLeft = 0;
@@ -2254,7 +2258,8 @@ static void waveControlStep(PlayLayer* pl) {
             }
             // You just let go of a hold (or pressed after a let-go). Until you click again it can't
             // tell spam from a turn, so the wave simply goes the way your button says.
-            w.follow = afterTurn;
+            // (the same when a wave part starts, so entering wave or respawning never zig-zags on its own)
+            w.follow = true;
             w.followUser = user;
         }
         if (w.follow) {
@@ -2307,15 +2312,20 @@ static void waveControlStep(PlayLayer* pl) {
                         w.cycle = base;
                         w.wander = 0.f;
                     }
+                    // The zig and zag of a pair are planned together: the angle sets how the pair is
+                    // split, and the course correction shifts time from one to the other, so every
+                    // pair lasts exactly as long as the last. Halfway through a zig or zag an even
+                    // zig-zag is right on the line, so that's where how far off it is was measured.
+                    float share = (1.f + steer) * 0.5f;
+                    if (human) share += (rnd01() - 0.5f) * 0.12f;
+                    share = std::clamp(share, 0.f, 1.f);
+                    float fix = w.midOff * 0.2f;
+                    w.midOff = 0.f;
+                    float upLen = std::clamp(share * w.cycle + fix, 1.f, std::max(1.f, w.cycle - 1.f));
+                    w.zigLen = upLen;
+                    w.zagLen = w.cycle - upLen;
                 }
-                float share = (1.f + steer) * 0.5f;
-                if (human) share += (rnd01() - 0.5f) * 0.12f;
-                share = std::clamp(share, 0.f, 1.f);
-                // halfway through a zig or zag an even zig-zag is right on the line, so that's where
-                // to measure how far off it is; correct a quarter of it per zig or zag
-                float behind = w.midOff;
-                w.midOff = 0.f;
-                float len = up ? share * w.cycle + behind * 0.25f : (1.f - share) * w.cycle - behind * 0.25f;
+                float len = up ? w.zigLen : w.zagLen;
                 if (human) len *= 0.85f + 0.3f * rnd01();
                 len = std::clamp(len, 1.f, base * 1.5f);
                 int ticks = (int)std::floor(len + w.carry);
@@ -2910,6 +2920,57 @@ static bool botAllowed(PlayLayer* pl) {
     return pl && !pl->m_isPlatformer && !pl->m_isPracticeMode && pl->m_player1 && pl->m_player2;
 }
 
+// Is a jump key (mouse, space, up, W) really down right now? Only Windows can tell; elsewhere
+// trust the clicks that came in.
+static bool jumpKeysDown() {
+#if defined(GEODE_IS_WINDOWS)
+    static constexpr int kKeys[] = { 0x01 /* left mouse */, 0x20 /* space */, 0x26 /* up */, 0x57 /* W */ };
+    for (int key : kKeys) {
+        if (GetAsyncKeyState(key) & 0x8000) return true;
+    }
+    return false;
+#elif defined(AP_MOCK)
+    return toy::g_keysDown;
+#else
+    return true;
+#endif
+}
+
+// You respawned or paused. The game doesn't step while you're dead or paused, so anything the
+// assists remember about your recent clicks is stale. Start clean: forget recent clicks and stop
+// every assist that clicks for you. If it thinks you're holding but no jump key is down, the
+// let-go got lost on the way, so let go now (holding through a respawn still works as normal).
+static void freshStart(PlayLayer* pl, char const* why) {
+    if (!pl || !userPlaying()) return;
+    bool stale = (A.userHeld[0] || A.userHeld[1]) && !jumpKeysDown();
+    if (stale) log::info("{}: you'd let go but the level never heard it, letting go now", why);
+    A.presses.clear();
+    A.held.fill(false);
+    A.wc.active = false;
+    A.wc.follow = false;
+    A.sc.active = false;
+    A.sc.haveV = false;
+    A.shipAssist = false;
+    A.snapActive = false;
+    A.snapChanges = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (stale) A.userHeld[i] = false;
+        A.late[i].fresh = false;
+        A.late[i].ring = nullptr;
+        A.late[i].groundTick = -1000;
+        A.late[i].leftByJump = true;
+        A.late[i].wasGround = false;
+        A.guardSwallow[i] = false;
+        A.letGoAt[i] = 0;
+        A.pressUsed[i] = true;
+        A.fly[i] = FlyState{};
+    }
+    if (stale) {
+        setButton(pl->m_player1, false);
+        setButton(pl->m_player2, false);
+    }
+}
+
 // Double-click guard: in ball and spider, a second press right after the last one is dropped
 // (and its release with it), so a double click doesn't flip or teleport you twice.
 static bool guardSwallows(PlayLayer* pl, int who, bool down) {
@@ -3023,6 +3084,7 @@ class $modify(APPlayLayer, PlayLayer) {
             }
             ap::onPlaybackReset(this);
         }
+        else if (ap::g_mode == ap::Mode::Idle) ap::freshStart(this, "respawned");
     }
 
     void onQuit() {
@@ -3070,6 +3132,7 @@ class $modify(APPlayLayer, PlayLayer) {
     void pauseGame(bool unfocused) {
         if (unfocused && ap::g_mode == ap::Mode::Solving) return;
         PlayLayer::pauseGame(unfocused);
+        if (ap::g_mode == ap::Mode::Idle) ap::freshStart(this, "paused");
     }
 };
 
