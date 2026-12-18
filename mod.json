@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.11.2",
+	"version": "v2.12.0",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave control, 4x feel for ship, UFO and swing, swing control, late and early click forgiveness, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
@@ -32,13 +32,21 @@
 		"wave-assist": {
 			"type": "string",
 			"name": "Wave assist",
-			"description": "<cy>Wave control</c>: your clicks steer and the wave follows with tiny, even zig-zags. Spam to go flat or at an angle (nearly flat snaps to flat), hold or let go for a clean diagonal straight away.\n<cy>60fps snap</c>: your clicks land on the edges of a 60fps frame, like playing at 60fps, while the game stays smooth.\n<cy>Off</c>: wave gets your clicks as they are.",
+			"description": "<cy>Wave control</c>: when you spam fast enough (see below), your clicks steer and the wave follows with tiny, even zig-zags. Spam to go flat or at an angle (nearly flat snaps to flat), hold or let go for a clean diagonal straight away.\n<cy>60fps snap</c>: your clicks land on the edges of a 60fps frame, like playing at 60fps, while the game stays smooth.\n<cy>Off</c>: wave gets your clicks as they are.",
 			"default": "Wave control",
 			"one-of": [
 				"Wave control",
 				"60fps snap",
 				"Off"
 			]
+		},
+		"wave-control-cps": {
+			"type": "int",
+			"name": "Wave control starts at (clicks a second)",
+			"description": "Wave control only takes over when you spam at least this fast. Slower clicks reach the wave exactly as you click them, so 3 clicks a second stays 3 clicks a second. Once it's on, it stays on while you hold or let go, and until you click slower than 4/5 of this (8 for 10). 0: always on.",
+			"default": 10,
+			"min": 0,
+			"max": 30
 		},
 		"wave-look": {
 			"type": "string",
