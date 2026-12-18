@@ -1,0 +1,71 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"id": "you.dashblox-editor",
+	"name": "Dashblox Editor",
+	"version": "v1.0.0",
+	"developer": "You",
+	"description": "Makes GD's level editor look and work like the Dashblox editor: its toolbar, object panel, Properties, Explorer and keys.",
+	"settings": {
+		"enabled": {
+			"type": "bool",
+			"name": "Dashblox editor",
+			"description": "Turn off to get GD's normal editor back. Takes effect the next time you open the editor.",
+			"default": true
+		},
+		"theme": {
+			"type": "string",
+			"name": "Theme",
+			"description": "Dashblox's editor themes. Takes effect the next time you open the editor.",
+			"default": "Ink",
+			"one-of": ["Ink", "Graphite", "Midnight", "Ember", "Dusk", "Paper"]
+		},
+		"opacity": {
+			"type": "int",
+			"name": "Panel opacity",
+			"description": "How see-through the panels are, in percent. Ink in Dashblox is 95.",
+			"default": 95,
+			"min": 40,
+			"max": 100,
+			"control": {
+				"arrows": true,
+				"arrow-step": 5,
+				"slider": true,
+				"slider-step": 1
+			}
+		},
+		"ui-size": {
+			"type": "int",
+			"name": "UI size",
+			"description": "100 matches Dashblox in a window the same height as GD's. Takes effect the next time you open the editor.",
+			"default": 100,
+			"min": 60,
+			"max": 160,
+			"control": {
+				"arrows": true,
+				"arrow-step": 10,
+				"slider": true,
+				"slider-step": 5
+			}
+		}
+	},
+	"resources": {
+		"sprites": [
+			"resources/icons/*.png"
+		],
+		"fonts": {
+			"dbx-semibold": {
+				"path": "resources/fonts/SourceSans3-SemiBold.ttf",
+				"size": 64,
+				"charset": "32-126,176,183,215,8226,8230"
+			},
+			"dbx-bold": {
+				"path": "resources/fonts/SourceSans3-Bold.ttf",
+				"size": 64,
+				"charset": "32-126,176,183,215,8226,8230"
+			}
+		}
+	}
+}
