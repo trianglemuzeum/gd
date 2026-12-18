@@ -78,6 +78,7 @@ struct Settings {
     int waveStyle = 2; // 0 off, 1 60fps snap, 2 wave control
     int snapFps = 60;
     int waveZig = 0;       // zig-zag size in ticks, 0: match how fast you spam
+    int waveCps = 10;      // Wave control only takes over when you spam at least this fast (0: always)
     int waveLook = 0;      // Wave control look: 0 even, 1 human (uneven, slight drift), 2 tiny
     bool tunnelGuide = true;
     int shipFeel = 4; // 0 off, else feels like 2x, 3x or 4x speed
@@ -121,6 +122,7 @@ static void loadSettings() {
     S.waveStyle = waveStyle == "Off" ? 0 : waveStyle == "60fps snap" ? 1 : 2;
     S.snapFps = std::clamp((int)mod->getSettingValue<int64_t>("wave-snap-fps"), 30, 120);
     S.waveZig = std::clamp((int)mod->getSettingValue<int64_t>("wave-zig-size"), 0, 12);
+    S.waveCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-control-cps"), 0, 30);
     auto waveLook = mod->getSettingValue<std::string>("wave-look");
     S.waveLook = waveLook == "Human" ? 1 : waveLook == "Tiny" ? 2 : 0;
     S.tunnelGuide = mod->getSettingValue<bool>("tunnel-guide");
@@ -1926,6 +1928,8 @@ struct Assists {
     bool shipAssist = false;
     float shipCarry = 0.f;
     WaveControl wc;
+    std::array<int, 3> wavePress{ -1000, -1000, -1000 }; // ticks of your last three presses
+    bool waveFast = false;        // you're spamming fast enough for Wave control
     SwingControl sc;
     LateClick late[2];
     int guardPress[2] = { -1000, -1000 }; // last ball or spider press, for the double-click guard
@@ -2036,9 +2040,28 @@ static void straightFlyStep(PlayLayer* pl) {
     }
 }
 
+// Wave control takes over once your last two clicks average at least the speed in the settings,
+// and lets go again when they drop below 4/5 of it, so spamming right at the limit doesn't flicker.
+// It's only checked when you press: a hold or let-go after spamming stays with Wave control.
+static void noteWavePress() {
+    auto& t = A.wavePress;
+    t[0] = t[1];
+    t[1] = t[2];
+    t[2] = A.tick;
+    if (S.waveCps <= 0) {
+        A.waveFast = true;
+        return;
+    }
+    float perClick = (float)(t[2] - t[0]) * 0.5f; // ticks per click, 240 ticks a second
+    float cps = perClick > 0.f ? 240.f / perClick : 0.f;
+    if (cps >= (float)S.waveCps) A.waveFast = true;
+    else if (cps < 0.8f * (float)S.waveCps) A.waveFast = false;
+}
+
 static void notePress() {
     A.presses.push_back(A.tick);
     while (A.presses.size() > 12) A.presses.pop_front();
+    noteWavePress();
 }
 
 // Bookkeeping at the start of every step you play.
@@ -2179,6 +2202,12 @@ static void waveControlStep(PlayLayer* pl) {
         !pl->m_playerDied;
     auto& w = A.wc;
     if (!usable) {
+        A.waveFast = false; // a new wave part (or attempt) waits for fast clicks again
+        stopWaveControl(pl);
+        return;
+    }
+    if (S.waveCps > 0 && !A.waveFast) {
+        // clicking slower than the setting: the wave gets your clicks as they are
         stopWaveControl(pl);
         return;
     }
@@ -2186,6 +2215,13 @@ static void waveControlStep(PlayLayer* pl) {
     bool user = A.userHeld[0];
     if (!w.active) {
         float avgPress = w.avgPress, avgGap = w.avgGap;
+        // start the zig-zags at the speed you're spamming right now
+        float perClick = (float)(A.wavePress[2] - A.wavePress[0]) * 0.5f;
+        if (S.waveCps > 0 && perClick >= 4.f && perClick <= 40.f) {
+            float k = perClick / std::max(1.f, avgPress + avgGap);
+            avgPress *= k;
+            avgGap *= k;
+        }
         w = WaveControl{};
         w.avgPress = avgPress;
         w.avgGap = avgGap;
@@ -2872,6 +2908,8 @@ static void setupAssists(PlayLayer* pl) {
     A.userHeld[0] = A.userHeld[1] = false;
     A.presses.clear();
     A.wc = WaveControl{};
+    A.wavePress.fill(-1000);
+    A.waveFast = false;
     A.sc = SwingControl{};
     A.late[0] = A.late[1] = LateClick{};
     A.guardPress[0] = A.guardPress[1] = -1000;
@@ -2948,6 +2986,8 @@ static void freshStart(PlayLayer* pl, char const* why) {
     A.held.fill(false);
     A.wc.active = false;
     A.wc.follow = false;
+    A.wavePress.fill(-1000);
+    A.waveFast = false;
     A.sc.active = false;
     A.sc.haveV = false;
     A.shipAssist = false;
