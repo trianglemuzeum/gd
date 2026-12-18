@@ -4,9 +4,10 @@ Assists for hard levels, plus a bot that can play classic levels by itself.
 
 - **F7** opens the settings (also a button on the pause screen).
 - **Q** (hold): straight fly for ship, wave, UFO and swing.
-- Wave assist: **60fps snap** makes your wave clicks land like they do at 60fps, so spam zig-zags come out even and straight, while the game stays smooth. Or pick **Even spam** in the settings.
-- **4x ship feel**: the ship moves up and down like it would at 4x speed, so straight flying is easier, while the level and music stay normal.
-- Light ship spam assist, and click leniency for slightly early orb and landing clicks.
+- **Wave control**: your clicks set the angle and the wave flies it with tiny, even zig-zags; a **tunnel guide** steers it round bends in tight tunnels. Or pick **60fps snap**.
+- **4x feel** for ship, UFO and swing: they move up and down like they would at 4x speed, while the level and music stay normal. Mini ship gets extra calm.
+- **Swing control** for steady swing spam, and a light ship spam assist.
+- Early and late clicks still count (orbs, landings, edges), and a double-click guard for ball and spider.
 - **E**: slow motion. **F**: freeze, then **G** to step one tick.
 - Smaller hitboxes against hazards, and hitbox display.
 - **F8**: Autopilot. It solves the level with the real game engine, then plays it with human-looking timing.
