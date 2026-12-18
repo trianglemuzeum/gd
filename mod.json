@@ -5,9 +5,9 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.9.0",
+	"version": "v2.10.0",
 	"developer": "You",
-	"description": "Autopilot plus assists: straight fly, 4x ship feel, wave and ship spam assists, click leniency, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
+	"description": "Autopilot plus assists: straight fly, wave control, 4x feel for ship, UFO and swing, swing control, late and early click forgiveness, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
 		"menu-key": {
 			"type": "keybind",
@@ -32,9 +32,27 @@
 		"wave-assist": {
 			"type": "string",
 			"name": "Wave assist",
-			"description": "<cy>60fps snap</c>: in wave, your clicks land on the edges of a 60fps frame, like playing at 60fps, which makes spam zig-zags even and straight. The game still runs and looks smooth at your real fps.\n<cy>Even spam</c>: when you spam, your zig-zag is replaced by an even, faster one that drifts the same way.\n<cy>Off</c>: wave gets your clicks as they are.",
-			"default": "60fps snap",
-			"one-of": ["60fps snap", "Even spam", "Off"]
+			"description": "<cy>Wave control</c>: your clicks steer and the wave follows with tiny, even zig-zags. Spam to go flat or at an angle (nearly flat snaps to flat), hold or let go for a clean diagonal straight away.\n<cy>60fps snap</c>: your clicks land on the edges of a 60fps frame, like playing at 60fps, while the game stays smooth.\n<cy>Off</c>: wave gets your clicks as they are.",
+			"default": "Wave control",
+			"one-of": [
+				"Wave control",
+				"60fps snap",
+				"Off"
+			]
+		},
+		"wave-zigzag": {
+			"type": "int",
+			"name": "Wave control zig-zag size (ticks)",
+			"description": "For Wave control: how many ticks each zig-zag goes before turning. 1 is the tightest, 2 looks like a fast mini wave, higher is bigger and slower.",
+			"default": 2,
+			"min": 1,
+			"max": 6
+		},
+		"tunnel-guide": {
+			"type": "bool",
+			"name": "Tunnel guide",
+			"description": "For Wave control: in a tight tunnel the wave is pulled toward the middle and steered round bends and slopes, looking a little ahead. You still control it; it just keeps you off the walls.",
+			"default": true
 		},
 		"wave-snap-fps": {
 			"type": "int",
@@ -44,20 +62,53 @@
 			"min": 30,
 			"max": 120
 		},
-		"wave-spam-cps": {
-			"type": "int",
-			"name": "Even spam speed (clicks per second)",
-			"description": "For the Even spam style only: how fast the evened-out zig-zag goes. Higher is straighter. Most people spam at about 8 to 14.",
-			"default": 25,
-			"min": 6,
-			"max": 60
-		},
 		"ship-feel": {
 			"type": "string",
 			"name": "Ship feels like speed",
 			"description": "The ship moves up and down as if the level were at this speed: over the same distance it rises and falls the way it would at that speed, so straight flying is easier and you get more time to correct. Heights stay the same and the level and music are untouched. It does nothing when the level is already that fast.\nThe catch: steep ship parts at slow speeds can't climb or drop as steeply. Set it to <cy>Off</c> if a part needs that.",
 			"default": "4x",
-			"one-of": ["Off", "2x", "3x", "4x"]
+			"one-of": [
+				"Off",
+				"2x",
+				"3x",
+				"4x"
+			]
+		},
+		"ufo-feel": {
+			"type": "string",
+			"name": "UFO feels like speed",
+			"description": "Like the ship setting, for UFO hops: they rise and fall the way they would at this speed. Taps, orbs and pads keep their full strength, so heights stay the same. Off turns it off.",
+			"default": "4x",
+			"one-of": [
+				"Off",
+				"2x",
+				"3x",
+				"4x"
+			]
+		},
+		"swing-feel": {
+			"type": "string",
+			"name": "Swing feels like speed",
+			"description": "Like the ship setting, for the swing: it rises and falls the way it would at this speed. Taps, orbs and pads keep their full strength, so heights stay the same. Off turns it off.",
+			"default": "4x",
+			"one-of": [
+				"Off",
+				"2x",
+				"3x",
+				"4x"
+			]
+		},
+		"mini-ship-calm": {
+			"type": "bool",
+			"name": "Mini-ship calm",
+			"description": "Mini ship moves up and down a further 20% slower on top of the ship setting (even in 4x levels), since it's much twitchier.",
+			"default": true
+		},
+		"swing-control": {
+			"type": "bool",
+			"name": "Swing control",
+			"description": "When you spam in swing, your flips are evened out so the swing holds a steady line at the angle you're steering. It turns off as soon as you stop spamming.",
+			"default": true
 		},
 		"ship-spam-assist": {
 			"type": "bool",
@@ -68,10 +119,26 @@
 		"click-leniency": {
 			"type": "int",
 			"name": "Click leniency (ticks)",
-			"description": "A click up to this many ticks too early still counts: if you let go just before an orb or a landing, the click is used when you get there. 240 ticks = 1 second, so 6 is 25 ms. 0 turns it off.",
+			"description": "A click up to this many ticks too early still counts: if you let go just before an orb or a landing, the click is used when you get there. In a run of quick jumps it allows 4 ticks more. 240 ticks = 1 second, so 6 is 25 ms. 0 turns it off.",
 			"default": 6,
 			"min": 0,
 			"max": 12
+		},
+		"late-clicks": {
+			"type": "int",
+			"name": "Late-click forgiveness (ticks)",
+			"description": "A click up to this many ticks late still counts: right after running off an edge (cube, ball, robot, spider) or right after passing an orb you didn't use (cube, ball, UFO, robot, spider, swing). 6 is 25 ms. 0 turns it off.",
+			"default": 6,
+			"min": 0,
+			"max": 12
+		},
+		"double-click-guard": {
+			"type": "int",
+			"name": "Double-click guard (ticks)",
+			"description": "Ball and spider: a second click this soon after the last one is ignored, so an accidental double click doesn't flip or teleport you twice. 8 ticks is about 33 ms. 0 turns it off.",
+			"default": 8,
+			"min": 0,
+			"max": 20
 		},
 		"hitbox-size": {
 			"type": "int",
