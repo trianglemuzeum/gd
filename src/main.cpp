@@ -2196,6 +2196,24 @@ static float guideWave(PlayerObject* p, WaveControl& w, float aim, bool spamming
     return aim;
 }
 
+// Which way a tight tunnel ahead goes, as up/down movement per tick (world units), so the
+// zig-zags can follow it. Inside a tunnel: from its middle here to its middle 8 ticks ahead.
+// Coming up to one: from where the wave is to the middle of the entrance. False outside tunnels.
+static bool tunnelDirection(PlayerObject* p, WaveControl const& w, float& perTick) {
+    if (g_walls.empty() || w.dx <= 0.f) return false;
+    constexpr float kTight = 150.f; // same as the guide: gaps narrower than 5 blocks
+    auto const& box = p->getObjectRect();
+    float half = std::max(2.f, box.size.height * 0.5f);
+    float x = p->getPositionX(), y = p->getPositionY();
+    float dir = p->m_isGoingLeft ? -1.f : 1.f;
+    auto now = wallsAt(x, y, half, kTight);
+    auto ahead = wallsAt(x + dir * w.dx * 8.f, y, half, kTight);
+    if (ahead.ceil - ahead.floor > kTight) return false;
+    float from = now.ceil - now.floor <= kTight ? (now.floor + now.ceil) * 0.5f : y;
+    perTick = ((ahead.floor + ahead.ceil) * 0.5f - from) / 8.f;
+    return true;
+}
+
 static void waveControlStep(PlayLayer* pl) {
     auto p = pl->m_player1;
     bool usable = S.waveStyle == 2 && userPlaying() && !A.straightHeld && !twoPlayer(pl) && p->m_isDart &&
@@ -2273,8 +2291,7 @@ static void waveControlStep(PlayLayer* pl) {
         // holding or letting go on purpose: straight along the diagonal
         w.intent = intentNow;
         w.aimY = y;
-        aim = y + (float)intentNow * g * w.speed * 6.f;
-        if (S.tunnelGuide) aim = guideWave(p, w, aim, false, &tunnelCap);
+        aim = y + (float)intentNow * g * w.speed * 6.f; // exactly your hold or let-go, tunnel or not
     }
     else {
         if (w.intent != 0) {
@@ -2325,13 +2342,18 @@ static void waveControlStep(PlayLayer* pl) {
             w.steer = std::abs(wanted) < 0.2f ? 0.f : std::clamp(step, -1.f, 1.f);
         }
         float steer = w.steer;
+        // In a tight tunnel the tunnel sets the angle instead: same zig-zags at your speed, only
+        // split between up and down so they follow it. No clicks of its own.
+        float tunnelV = 0.f;
+        bool tunnel = S.tunnelGuide && S.waveLook != 2 && w.speed > 0.f && tunnelDirection(p, w, tunnelV);
+        if (tunnel) steer = std::clamp(tunnelV * g / w.speed, -1.f, 1.f);
         w.aimY += steer * g * w.speed;
         w.aimY = std::clamp(w.aimY, y - 24.f, y + 24.f);
         aim = w.aimY;
         if (S.tunnelGuide) aim = guideWave(p, w, aim, true, &tunnelCap);
         // how long one zig (or zag) is: your setting, or half of one of your clicks
         float tooth = S.waveZig > 0 ? (float)S.waveZig : std::clamp((w.avgPress + w.avgGap) * 0.5f, 2.f, 12.f);
-        if (S.waveLook != 2 && w.speed > 0.f && tunnelCap == 0) {
+        if (S.waveLook != 2 && w.speed > 0.f) {
             // Even (or Human): zigs and zags at the speed you spam, sized so the wave stays on the
             // line. Human adds a little natural unevenness and lets the line drift slightly.
             bool human = S.waveLook == 1;
@@ -2355,7 +2377,7 @@ static void waveControlStep(PlayLayer* pl) {
                     float share = (1.f + steer) * 0.5f;
                     if (human) share += (rnd01() - 0.5f) * 0.12f;
                     share = std::clamp(share, 0.f, 1.f);
-                    float fix = w.midOff * 0.2f;
+                    float fix = w.midOff * (tunnel ? 0.35f : 0.2f); // in a tunnel, back to the middle quicker
                     w.midOff = 0.f;
                     float upLen = std::clamp(share * w.cycle + fix, 1.f, std::max(1.f, w.cycle - 1.f));
                     w.zigLen = upLen;
