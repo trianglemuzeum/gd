@@ -71,10 +71,17 @@ struct Settings {
     double slowSpeed = 0.5;
     bool showHitboxes = false;
     bool hitboxesOnDeath = false;
-    int waveStyle = 1; // 0 off, 1 60fps snap, 2 even spam
+    int waveStyle = 2; // 0 off, 1 60fps snap, 2 wave control
     int snapFps = 60;
+    int waveZig = 2;
+    bool tunnelGuide = true;
     int shipFeel = 4; // 0 off, else feels like 2x, 3x or 4x speed
-    int waveSpamCps = 25;
+    int ufoFeel = 4;
+    int swingFeel = 4;
+    bool miniShipCalm = true;
+    bool swingControl = true;
+    int lateClicks = 6;
+    int doubleGuard = 8;
     bool shipSpam = true;
     int leniency = 6;
     // click sounds
@@ -106,11 +113,21 @@ static void loadSettings() {
     S.showHitboxes = mod->getSettingValue<bool>("show-hitboxes");
     S.hitboxesOnDeath = mod->getSettingValue<bool>("hitboxes-on-death");
     auto waveStyle = mod->getSettingValue<std::string>("wave-assist");
-    S.waveStyle = waveStyle == "Off" ? 0 : waveStyle == "Even spam" ? 2 : 1;
+    S.waveStyle = waveStyle == "Off" ? 0 : waveStyle == "60fps snap" ? 1 : 2;
     S.snapFps = std::clamp((int)mod->getSettingValue<int64_t>("wave-snap-fps"), 30, 120);
-    auto shipFeel = mod->getSettingValue<std::string>("ship-feel");
-    S.shipFeel = shipFeel == "2x" ? 2 : shipFeel == "3x" ? 3 : shipFeel == "4x" ? 4 : 0;
-    S.waveSpamCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-spam-cps"), 6, 60);
+    S.waveZig = std::clamp((int)mod->getSettingValue<int64_t>("wave-zigzag"), 1, 6);
+    S.tunnelGuide = mod->getSettingValue<bool>("tunnel-guide");
+    auto feelOf = [&](char const* key) {
+        auto v = mod->getSettingValue<std::string>(key);
+        return v == "2x" ? 2 : v == "3x" ? 3 : v == "4x" ? 4 : 0;
+    };
+    S.shipFeel = feelOf("ship-feel");
+    S.ufoFeel = feelOf("ufo-feel");
+    S.swingFeel = feelOf("swing-feel");
+    S.miniShipCalm = mod->getSettingValue<bool>("mini-ship-calm");
+    S.swingControl = mod->getSettingValue<bool>("swing-control");
+    S.lateClicks = std::clamp((int)mod->getSettingValue<int64_t>("late-clicks"), 0, 12);
+    S.doubleGuard = std::clamp((int)mod->getSettingValue<int64_t>("double-click-guard"), 0, 20);
     S.shipSpam = mod->getSettingValue<bool>("ship-spam-assist");
     S.leniency = std::clamp((int)mod->getSettingValue<int64_t>("click-leniency"), 0, 12);
     S.clickSounds = mod->getSettingValue<bool>("click-sounds");
@@ -1828,6 +1845,49 @@ struct FlyState {
     float peak = 0.f;   // UFO: highest point since that tap
 };
 
+// Wave control: your clicks set the path, the wave follows it with tiny even zig-zags.
+struct WaveControl {
+    bool active = false;
+    int intent = 0;              // 0 clicking, 1 holding on purpose, -1 letting go on purpose
+    float aimY = 0.f;            // the line the wave follows
+    float duty = 0.5f;           // how much of each click you hold, averaged over recent clicks
+    int pressLen = 0;            // length of the press of the click in progress
+    float lastX = 0.f, lastY = 0.f;
+    float speed = 0.f;           // how far the wave moves up or down per tick
+    float dx = 0.f;              // how far it moves along per tick
+    float avgPress = 10.f, avgGap = 10.f; // your usual press and let-go, kept between wave parts
+    int clicks = 0;              // clicks since the line was last restarted
+    int runStart = 0;            // tick your current press or let-go started
+    bool lastUser = false;
+    bool out = false;            // what the wave is getting
+    int dwell = 0;               // ticks since the wave last changed direction
+};
+
+// Swing control: same idea for swing, on its up-and-down speed.
+struct SwingControl {
+    bool active = false;
+    bool virtualUp = false;       // which way gravity would be from your clicks alone
+    std::array<float, 128> raw{}; // the vertical speed your clicks steer, per tick
+    int count = 0;
+    float rawV = 0.f;
+    float lastY = 0.f, lastV = 0.f;
+    bool haveV = false;
+    float accel = 0.f;            // how much one tick of gravity changes the speed
+    int dwell = 0;
+    int tapRelease = -1;          // tick to let go of a flip tap
+};
+
+// Late clicks, per player.
+struct LateClick {
+    int groundTick = -1000;       // last tick on the ground
+    bool leftByJump = true;       // it left the ground by jumping, not by running off an edge
+    bool wasGround = false;
+    RingObject* ring = nullptr;   // an orb it touched but didn't use
+    int ringTick = -1000;
+    bool fresh = false;           // a press that no step has seen yet
+    int pressTick = -1000;        // tick of that press
+};
+
 struct Assists {
     bool straightHeld = false;
     FlyState fly[2];
@@ -1844,13 +1904,16 @@ struct Assists {
     int tick = 1000;              // counts physics steps while you play
     std::array<bool, 128> held{}; // your own button, per tick
     std::deque<int> presses;      // ticks of your recent presses
-    bool spamActive = false;
-    int spamMode = 0; // which mode the spam assist is running in (2 = wave)
     bool shipAssist = false;
     float shipCarry = 0.f;
-    int spamPhase = 0;
-    int spamHold = 0;
-    float spamCarry = 0.f;
+    WaveControl wc;
+    SwingControl sc;
+    LateClick late[2];
+    int guardPress[2] = { -1000, -1000 }; // last ball or spider press, for the double-click guard
+    bool guardSwallow[2] = { false, false };
+    bool lateLogged = false;
+    float feelDv[2] = { 0.f, 0.f };   // usual change in vertical speed per tick, per player
+    int feelSamples[2] = { 0, 0 };
     // 60fps wave
     bool snapActive = false;
     bool snapOn = false;  // what the wave is getting
@@ -1858,6 +1921,7 @@ struct Assists {
     // 4x ship
     bool feelActive = false;
     bool feelLogged = false;
+    std::string feelName;
     // click leniency, per player
     int pressTick[2] = { 0, 0 };
     int releaseTick[2] = { 0, 0 };
@@ -1953,63 +2017,376 @@ static void straightFlyStep(PlayLayer* pl) {
     }
 }
 
-// Wave spam assist: while you spam in wave, it measures how much of the time you hold (that sets
-// the direction the wave drifts) and plays the same hold-to-release ratio back as an even,
-// faster zig-zag. Same overall path as yours, smaller and steadier zig-zags.
-static void stopWaveSpam(PlayLayer* pl) {
-    if (!A.spamActive) return;
-    A.spamActive = false;
-    setButton(pl->m_player1, A.userHeld[0]);
-    if (dualOn(pl)) setButton(pl->m_player2, A.userHeld[1]);
-}
-
 static void notePress() {
     A.presses.push_back(A.tick);
     while (A.presses.size() > 12) A.presses.pop_front();
 }
 
-static void waveSpamStep(PlayLayer* pl) {
+// Bookkeeping at the start of every step you play.
+static void tickStep() {
     ++A.tick;
     A.held[A.tick % A.held.size()] = A.userHeld[0];
     while (!A.presses.empty() && A.tick - A.presses.front() > 84) A.presses.pop_front();
-    auto p1 = pl->m_player1;
-    int mode = p1->m_isDart ? 2 : 0;
-    bool enabled = mode == 2 && S.waveStyle == 2;
-    bool usable = enabled && userPlaying() && !A.straightHeld && !twoPlayer(pl);
-    if (!usable || (A.spamActive && mode != A.spamMode)) {
-        stopWaveSpam(pl);
-        if (!usable) return;
+}
+
+enum class Gm { Cube, Ship, Ball, Ufo, Wave, Robot, Spider, Swing };
+
+static Gm gamemode(PlayerObject* p) {
+    if (p->m_isShip) return Gm::Ship;
+    if (p->m_isBird) return Gm::Ufo;
+    if (p->m_isBall) return Gm::Ball;
+    if (p->m_isDart) return Gm::Wave;
+    if (p->m_isRobot) return Gm::Robot;
+    if (p->m_isSpider) return Gm::Spider;
+    if (p->m_isSwing) return Gm::Swing;
+    return Gm::Cube;
+}
+
+// ------------------------------------------------------------------ walls (for the tunnel guide)
+// Blocks, slopes and hazards of the level, sorted into strips along x so the walls around the
+// wave can be found quickly.
+
+constexpr float kStrip = 60.f;
+static std::unordered_map<int, std::vector<GameObject*>> g_walls;
+
+static void indexWalls(PlayLayer* pl) {
+    g_walls.clear();
+    if (!pl->m_objects) return;
+    size_t kept = 0;
+    for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
+        if (!obj) continue;
+        auto type = obj->m_objectType;
+        if (type != GameObjectType::Solid && type != GameObjectType::Hazard && type != GameObjectType::Slope) continue;
+        if (obj->m_isPassable || obj->m_isNoTouch) continue;
+        auto const& r = obj->getObjectRect();
+        int from = (int)std::floor(r.getMinX() / kStrip), to = (int)std::floor(r.getMaxX() / kStrip);
+        for (int b = from; b <= to && b - from < 64; ++b) g_walls[b].push_back(obj);
+        ++kept;
     }
-    if (!A.spamActive) {
-        if (A.presses.size() < 3) return; // 3 presses within 0.35 s counts as spamming
-        A.spamActive = true;
-        A.spamMode = mode;
-        A.spamPhase = 0;
-        A.spamCarry = 0.f;
+    log::info("walls: {} blocks, slopes and hazards indexed", kept);
+}
+
+struct Walls {
+    float floor = -1e9f; // top of the nearest wall below
+    float ceil = 1e9f;   // bottom of the nearest wall above
+};
+
+// The nearest walls below and above height y, for anything overlapping x +- half.
+static Walls wallsAt(float x, float y, float half, float range) {
+    Walls w;
+    int strip = (int)std::floor(x / kStrip);
+    for (int b = strip - 1; b <= strip + 1; ++b) {
+        auto it = g_walls.find(b);
+        if (it == g_walls.end()) continue;
+        for (auto obj : it->second) {
+            if (obj->m_isGroupDisabled) continue;
+            auto const& r = obj->getObjectRect();
+            if (r.getMaxX() < x - half || r.getMinX() > x + half) continue;
+            float lo = r.getMinY(), hi = r.getMaxY();
+            if (obj->m_objectType == GameObjectType::Slope) {
+                // a slope's wall is its diagonal: below you it's a floor, above you a ceiling
+                float sx = std::clamp(x, r.getMinX(), r.getMaxX());
+                float sy = (float)obj->slopeYPos(sx);
+                if (y > sy) hi = sy;
+                else lo = sy;
+            }
+            if (hi <= y && y - hi < range) w.floor = std::max(w.floor, hi);
+            else if (lo >= y && lo - y < range) w.ceil = std::min(w.ceil, lo);
+        }
     }
-    else if (A.presses.empty()) {
-        stopWaveSpam(pl); // no press for 0.35 s: you're holding or letting go on purpose
+    return w;
+}
+
+// ------------------------------------------------------------------ wave control
+// Your clicks set an angle: how much of each click you hold (press vs let-go) says how steeply
+// you want to climb or drop, and nearly even clicks mean flat. The wave flies a straight line at
+// that angle with tiny even zig-zags, updated every click. A press or let-go longer than your
+// usual click is a hold or let-go on purpose: the wave takes the diagonal right away.
+
+static void stopWaveControl(PlayLayer* pl) {
+    if (!A.wc.active) return;
+    A.wc.active = false;
+    setButton(pl->m_player1, A.userHeld[0]);
+    if (dualOn(pl)) setButton(pl->m_player2, A.userHeld[1]);
+}
+
+// Tunnel guide: in a tight tunnel, pull the line toward the middle (looking a little ahead so it
+// goes round bends and slopes) and never let the wave get closer to a wall than one zig-zag.
+// Returns the aim; `line` (the steered line) is pulled along with it while you spam.
+static float guideWave(PlayerObject* p, WaveControl& w, float aim, bool spamming) {
+    if (g_walls.empty() || w.dx <= 0.f) return aim;
+    constexpr float kTight = 150.f; // gaps narrower than 5 blocks count as a tunnel
+    auto const& box = p->getObjectRect();
+    float half = std::max(2.f, box.size.height * 0.5f);
+    float x = p->getPositionX(), y = p->getPositionY();
+    float dir = p->m_isGoingLeft ? -1.f : 1.f;
+    auto now = wallsAt(x, y, half, kTight);
+    auto ahead = wallsAt(x + dir * w.dx * 8.f, y, half, kTight);
+    float gapNow = now.ceil - now.floor, gapAhead = ahead.ceil - ahead.floor;
+    if (gapNow > kTight && gapAhead > kTight) return aim;
+    float margin = half + w.speed * (float)(S.waveZig + 1);
+    if (spamming && gapNow <= kTight && gapAhead <= kTight) {
+        float mid = 0.4f * (now.floor + now.ceil) * 0.5f + 0.6f * (ahead.floor + ahead.ceil) * 0.5f;
+        float gap = std::min(gapNow, gapAhead);
+        float pull = std::clamp((kTight - gap) / std::max(1.f, kTight - 2.f * half - 4.f), 0.f, 1.f);
+        w.aimY += (mid - w.aimY) * pull * 0.25f;
+        aim += (mid - aim) * pull * 0.25f;
+    }
+    // stay off the walls, here and just ahead
+    float lo = std::max(now.floor, ahead.floor) + margin, hi = std::min(now.ceil, ahead.ceil) - margin;
+    if (hi < lo) {
+        lo = now.floor + margin;
+        hi = now.ceil - margin;
+    }
+    if (hi >= lo) {
+        aim = std::clamp(aim, lo, hi);
+        if (spamming) w.aimY = std::clamp(w.aimY, lo, hi);
+    }
+    return aim;
+}
+
+static void waveControlStep(PlayLayer* pl) {
+    auto p = pl->m_player1;
+    bool usable = S.waveStyle == 2 && userPlaying() && !A.straightHeld && !twoPlayer(pl) && p->m_isDart &&
+        !pl->m_playerDied;
+    auto& w = A.wc;
+    if (!usable) {
+        stopWaveControl(pl);
         return;
     }
-    // how much of the time you were holding, over about two of your clicks
-    int window = 40;
+    float x = p->getPositionX(), y = p->getPositionY();
+    bool user = A.userHeld[0];
+    if (!w.active) {
+        float avgPress = w.avgPress, avgGap = w.avgGap;
+        w = WaveControl{};
+        w.avgPress = avgPress;
+        w.avgGap = avgGap;
+        w.active = true;
+        w.out = isHolding(p);
+        w.lastUser = user;
+        w.runStart = A.tick;
+        w.lastX = x;
+        w.lastY = y;
+        w.aimY = y;
+        w.intent = 2; // nothing yet: decided below
+    }
+    float dy = std::abs(y - w.lastY), dxs = std::abs(x - w.lastX);
+    if (dy > 0.01f && dy < 20.f) w.speed = w.speed > 0.f ? w.speed * 0.8f + dy * 0.2f : dy;
+    if (dxs > 0.01f && dxs < 20.f) w.dx = w.dx > 0.f ? w.dx * 0.8f + dxs * 0.2f : dxs;
+    w.lastX = x;
+    w.lastY = y;
+    // a press (or let-go) much longer than your usual one is on purpose
+    float cycle = w.avgPress + w.avgGap;
+    int holdLimit = std::clamp((int)std::lround(std::max(1.5f * w.avgPress, 0.75f * cycle)) + 2, 6, 40);
+    int gapLimit = std::clamp((int)std::lround(std::max(1.5f * w.avgGap, 0.75f * cycle)) + 2, 6, 40);
+    if (user != w.lastUser) {
+        int len = A.tick - w.runStart;
+        if (w.lastUser) {
+            // a press just ended
+            w.pressLen = len <= holdLimit ? len : 0;
+            if (len <= 40) w.avgPress = w.avgPress * 0.7f + (float)len * 0.3f;
+        }
+        else {
+            // a let-go just ended: one whole click (press + let-go) is done
+            if (len <= 40) w.avgGap = w.avgGap * 0.7f + (float)len * 0.3f;
+            if (len <= gapLimit && w.pressLen > 0 && w.intent == 0) {
+                float share = (float)w.pressLen / (float)(w.pressLen + len);
+                w.duty += (share - w.duty) * (w.clicks < 3 ? 0.6f : 0.35f); // quicker for the first clicks
+                ++w.clicks;
+            }
+            w.pressLen = 0;
+        }
+        w.runStart = A.tick;
+        w.lastUser = user;
+    }
+    int run = A.tick - w.runStart;
+    int intentNow = run > (user ? holdLimit : gapLimit) ? (user ? 1 : -1) : 0;
+    float g = p->m_isUpsideDown ? -1.f : 1.f; // holding moves against gravity
+    float aim;
+    if (intentNow != 0) {
+        // holding or letting go on purpose: straight along the diagonal
+        w.intent = intentNow;
+        w.aimY = y;
+        aim = y + (float)intentNow * g * w.speed * 6.f;
+        if (S.tunnelGuide) aim = guideWave(p, w, aim, false);
+    }
+    else {
+        if (w.intent != 0) {
+            // back to clicking: start a fresh line here, flat until your clicks say otherwise
+            w.intent = 0;
+            w.aimY = y;
+            w.duty = 0.5f;
+            w.clicks = 0;
+        }
+        float steer = 2.f * w.duty - 1.f; // -1 straight down .. 1 straight up
+        if (std::abs(steer) < 0.2f) steer = 0.f; // nearly even clicks: flat
+        w.aimY += steer * g * w.speed;
+        w.aimY = std::clamp(w.aimY, y - 24.f, y + 24.f);
+        aim = w.aimY;
+        if (S.tunnelGuide) aim = guideWave(p, w, aim, true);
+    }
+    bool want = (aim - y) * g > 0.f;
+    ++w.dwell;
+    if (want != w.out && w.dwell >= S.waveZig) {
+        w.out = want;
+        w.dwell = 0;
+    }
+    setButton(p, w.out);
+    if (dualOn(pl)) setButton(pl->m_player2, w.out);
+}
+
+// ------------------------------------------------------------------ swing control
+// While you spam in swing, your clicks steer a vertical speed (each click flips which way it
+// would speed up); that's smoothed over one click, and the swing is flipped evenly to hold it.
+
+static void stopSwingControl(PlayLayer* pl) {
+    auto& c = A.sc;
+    if (!c.active) return;
+    c.active = false;
+    auto p = pl->m_player1;
+    // hand back with gravity the way your own clicks left it
+    if (p->m_isSwing && p->m_isUpsideDown != c.virtualUp && !pl->m_playerDied) {
+        if (isHolding(p)) p->releaseButton(PlayerButton::Jump);
+        p->pushButton(PlayerButton::Jump);
+    }
+    setButton(p, A.userHeld[0]);
+}
+
+static void swingControlStep(PlayLayer* pl, bool freshPress) {
+    auto p = pl->m_player1;
+    auto& c = A.sc;
+    bool usable = S.swingControl && userPlaying() && !A.straightHeld && !twoPlayer(pl) && !dualOn(pl) &&
+        p->m_isSwing && !pl->m_playerDied;
+    float y = p->getPositionY();
+    if (!usable) {
+        stopSwingControl(pl);
+        c.haveV = false;
+        return;
+    }
+    float v = c.haveV ? y - c.lastY : 0.f;
+    if (c.haveV) {
+        float a = std::abs(v - c.lastV);
+        if (a > 0.0001f && a < 2.f) c.accel = c.accel > 0.f ? c.accel * 0.9f + a * 0.1f : a;
+    }
+    c.lastY = y;
+    c.lastV = v;
+    bool hadV = c.haveV;
+    c.haveV = true;
+    if (!c.active) {
+        if (A.presses.size() < 3 || !hadV || c.accel <= 0.f) return; // 3 presses within 0.35 s: spamming
+        c.active = true;
+        c.virtualUp = p->m_isUpsideDown;
+        c.rawV = v;
+        c.count = 0;
+        c.dwell = 0;
+        c.tapRelease = -1;
+    }
+    else if (A.presses.empty()) {
+        stopSwingControl(pl); // no press for 0.35 s
+        return;
+    }
+    if (freshPress) c.virtualUp = !c.virtualUp;
+    c.rawV += c.virtualUp ? c.accel : -c.accel;
+    c.raw[c.count % c.raw.size()] = c.rawV;
+    ++c.count;
+    int window = 24;
     if (A.presses.size() >= 2) {
-        int gap = (A.presses.back() - A.presses.front()) / (int)(A.presses.size() - 1);
-        window = std::clamp(gap * 2, 16, 72);
+        window = std::clamp((A.presses.back() - A.presses.front()) / (int)(A.presses.size() - 1), 6, 60);
     }
-    int heldTicks = 0;
-    for (int k = 0; k < window; ++k) heldTicks += A.held[(A.tick - k) % A.held.size()] ? 1 : 0;
-    float duty = (float)heldTicks / (float)window;
-    int period = std::clamp((int)std::lround(240.0 / S.waveSpamCps), 2, 40);
-    if (A.spamPhase == 0) {
-        float want = duty * period + A.spamCarry;
-        A.spamHold = (int)std::floor(want);
-        A.spamCarry = want - (float)A.spamHold;
+    int n = std::min(window, c.count);
+    float sum = 0.f;
+    for (int k = 0; k < n; ++k) sum += c.raw[(c.count - 1 - k) % c.raw.size()];
+    float aimV = sum / (float)n;
+    if (c.tapRelease >= 0 && A.tick >= c.tapRelease) {
+        setButton(p, false);
+        c.tapRelease = -1;
     }
-    bool hold = A.spamPhase < A.spamHold;
-    A.spamPhase = (A.spamPhase + 1) % period;
-    setButton(pl->m_player1, hold);
-    if (dualOn(pl)) setButton(pl->m_player2, hold);
+    bool wantUp = v < aimV;
+    ++c.dwell;
+    if (wantUp != p->m_isUpsideDown && c.dwell >= 2 && c.tapRelease < 0) {
+        setButton(p, false);
+        p->pushButton(PlayerButton::Jump); // a flip
+        c.tapRelease = A.tick + 1;
+        c.dwell = 0;
+    }
+}
+
+// ------------------------------------------------------------------ late clicks
+// A click a few ticks late still counts: right after running off an edge (cube, ball, robot,
+// spider) the step is played as if you were still on it, and right after passing an orb you
+// didn't use (all of those plus UFO and swing) the orb is used.
+
+static bool lateOrbMode(Gm m) {
+    return m != Gm::Ship && m != Gm::Wave;
+}
+
+static bool lateGroundMode(Gm m) {
+    return m == Gm::Cube || m == Gm::Ball || m == Gm::Robot || m == Gm::Spider;
+}
+
+static RingObject* freshRing(PlayerObject* p, int i) {
+    if (!p->m_touchingRings) return nullptr;
+    for (auto obj : CCArrayExt<CCObject*>(p->m_touchingRings)) {
+        auto ring = typeinfo_cast<RingObject*>(obj);
+        if (ring && !(i == 0 ? ring->m_activatedByPlayer1 : ring->m_activatedByPlayer2)) return ring;
+    }
+    return nullptr;
+}
+
+static void lateClickStep(PlayLayer* pl) {
+    PlayerObject* ps[2] = { pl->m_player1, pl->m_player2 };
+    int count = dualOn(pl) || twoPlayer(pl) ? 2 : 1;
+    for (int i = 0; i < count; ++i) {
+        auto p = ps[i];
+        auto& l = A.late[i];
+        bool fresh = l.fresh;
+        l.fresh = false;
+        if (!p || pl->m_playerDied || !userPlaying() || pl->m_isPlatformer) continue;
+        bool ground = p->m_isOnGround;
+        if (ground) {
+            l.groundTick = A.tick;
+            l.leftByJump = false;
+        }
+        else if (l.wasGround) {
+            // just left the ground: by jumping if the button was down (or just pressed)
+            l.leftByJump = isHolding(p) || A.tick - l.pressTick <= 2;
+        }
+        l.wasGround = ground;
+        auto touching = freshRing(p, i);
+        if (touching) {
+            l.ring = touching;
+            l.ringTick = A.tick;
+        }
+        // while an assist is clicking for you, your click on an orb still uses the orb
+        if (fresh && touching && (A.wc.active || A.sc.active || A.shipAssist || A.snapActive)) {
+            p->ringJump(touching, true);
+            if (i == 0) touching->m_activatedByPlayer1 = true;
+            else touching->m_activatedByPlayer2 = true;
+            l.ring = nullptr;
+            continue;
+        }
+        if (!fresh || S.lateClicks <= 0) continue;
+        auto m = gamemode(p);
+        int late = S.lateClicks;
+        if (lateOrbMode(m) && l.ring && A.tick - l.ringTick <= late && A.tick != l.ringTick && !freshRing(p, i) &&
+            !(i == 0 ? l.ring->m_activatedByPlayer1 : l.ring->m_activatedByPlayer2)) {
+            p->ringJump(l.ring, true);
+            if (i == 0) l.ring->m_activatedByPlayer1 = true;
+            else l.ring->m_activatedByPlayer2 = true;
+            if (!A.lateLogged) log::info("late click: orb used {} ticks after leaving it", A.tick - l.ringTick);
+            A.lateLogged = true;
+            A.pressUsed[i] = true;
+            l.ring = nullptr;
+            continue;
+        }
+        if (lateGroundMode(m) && !ground && !l.leftByJump && A.tick - l.groundTick <= late) {
+            p->m_isOnGround = true; // this step plays your click as if you were still on the edge
+            l.leftByJump = true;
+            A.pressUsed[i] = true;
+            if (!A.lateLogged) log::info("late click: jump {} ticks after leaving the ground", A.tick - l.groundTick);
+            A.lateLogged = true;
+        }
+    }
 }
 
 // 60fps wave: in wave, your clicks only reach the game on the edges of a 60fps frame (every 4th
@@ -2069,8 +2446,8 @@ static double unitsPerSecond(float speed) {
     return speed * 360.0;
 }
 
-static double feelUnitsPerSecond() {
-    switch (S.shipFeel) {
+static double feelUnitsPerSecond(int feel) {
+    switch (feel) {
         case 2: return 387.42;
         case 3: return 468.0;
         case 4: return 576.0;
@@ -2078,12 +2455,30 @@ static double feelUnitsPerSecond() {
     }
 }
 
+// Which speed this player's mode should feel like (0: leave it alone).
+static int feelOf(PlayerObject* p) {
+    if (p->m_isShip) return S.shipFeel;
+    if (p->m_isBird) return S.ufoFeel;
+    if (p->m_isSwing) return S.swingFeel;
+    return 0;
+}
+
 static bool shipFeelPlayer(PlayerObject* p) {
-    return p && p->m_isShip && !p->m_isOnGround && !p->m_isOnSlope;
+    return p && (p->m_isShip || p->m_isBird || p->m_isSwing) && !p->m_isOnGround && !p->m_isOnSlope;
+}
+
+// How much slower its up and down should run.
+static double feelFactor(PlayerObject* p) {
+    int feel = feelOf(p);
+    double k = feel ? std::min(1.0, unitsPerSecond(p->m_playerSpeed) / feelUnitsPerSecond(feel)) : 1.0;
+    if (p->m_isShip && S.miniShipCalm && p->m_vehicleSize < 1.f) k *= 0.8; // mini ship: extra gentle
+    return k;
 }
 
 static void shipFeelBefore(PlayLayer* pl, ShipFeel& f) {
-    if (!S.shipFeel || !userPlaying() || pl->m_isPlatformer || pl->m_playerDied) return;
+    // straight fly flies for you, so it gets the normal physics it was made for
+    if (!userPlaying() || pl->m_isPlatformer || pl->m_playerDied || A.straightHeld) return;
+    if (!S.shipFeel && !S.ufoFeel && !S.swingFeel && !S.miniShipCalm) return;
     PlayerObject* ps[2] = { pl->m_player1, pl->m_player2 };
     int count = dualOn(pl) ? 2 : 1;
     for (int i = 0; i < count; ++i) {
@@ -2109,16 +2504,28 @@ static void shipFeelAfter(PlayLayer* pl, ShipFeel const& f) {
         auto pos = p->getPosition();
         float dy = pos.y - f.y[i];
         if (std::abs(dy) > 16.f || std::abs(pos.x - f.x[i]) > 16.f) continue; // a teleport or respawn
-        double k = unitsPerSecond(p->m_playerSpeed) / feelUnitsPerSecond();
+        double k = feelFactor(p);
         if (k >= 0.999) continue; // already that fast
+        // A sudden kick (a UFO tap, an orb, a pad) keeps its full strength; only the steady pull of
+        // gravity or the engine is slowed. That keeps hop and orb heights the same.
+        double dv = p->m_yVelocity - f.vy[i];
+        bool kick = p->m_usedRingThisStep || (p->m_isBird && A.tick - A.late[i].pressTick <= 1);
+        if (A.feelSamples[i] >= 3 && std::abs(dv) > 4.0 * A.feelDv[i] + 1e-6) kick = true;
+        if (!kick) {
+            float a = (float)std::abs(dv);
+            A.feelDv[i] = A.feelSamples[i] == 0 ? a : A.feelDv[i] * 0.9f + a * 0.1f;
+            ++A.feelSamples[i];
+            p->m_yVelocity = f.vy[i] + dv * k;
+        }
         float y = f.y[i] + (float)(dy * k);
-        p->m_yVelocity = f.vy[i] + (p->m_yVelocity - f.vy[i]) * k;
         p->m_position.y = y;
         p->setPosition({ pos.x, y });
         applied = true;
+        int feel = feelOf(p);
+        A.feelName = feel ? fmt::format("{}x {}", feel, p->m_isShip ? "ship" : p->m_isBird ? "UFO" : "swing") : "calm mini ship";
         if (!A.feelLogged) {
             A.feelLogged = true;
-            log::info("{}x ship: the ship's up and down runs at {:.2f} of normal here", S.shipFeel, k);
+            log::info("{} feel: up and down runs at {:.2f} of normal here", p->m_isShip ? "ship" : p->m_isBird ? "UFO" : "swing", k);
         }
     }
     A.feelActive = applied;
@@ -2194,7 +2601,9 @@ static void leniencyStep(PlayLayer* pl) {
         bool landed = ground && !A.wasGround[i];
         A.wasGround[i] = ground;
         if (A.pressUsed[i]) continue;
-        bool expired = A.userHeld[i] ? A.tick - A.pressTick[i] > 120 : A.tick - A.releaseTick[i] > S.leniency;
+        // in a run of quick jumps (2 or more presses within 0.35 s) it's a little more forgiving
+        int leniency = S.leniency + (A.presses.size() >= 2 ? 4 : 0);
+        bool expired = A.userHeld[i] ? A.tick - A.pressTick[i] > 120 : A.tick - A.releaseTick[i] > leniency;
         if (S.leniency <= 0 || expired || !lenientMode(p) || p->m_ringJumpedSincePress) {
             A.pressUsed[i] = true;
             continue;
@@ -2314,9 +2723,10 @@ static void updateStatus() {
     if (S.hitboxScale < 100) t += fmt::format("  |  Hitbox {}%", S.hitboxScale);
     if (A.slowmo) t += fmt::format("  |  Speed {:.2f}x", S.slowSpeed);
     if (A.straightHeld) t += "  |  Straight fly";
-    if (A.spamActive) t += "  |  Wave assist";
+    if (A.wc.active) t += "  |  Wave control";
+    if (A.sc.active) t += "  |  Swing control";
     if (A.snapActive) t += fmt::format("  |  {}fps wave", S.snapFps);
-    if (A.feelActive && userPlaying()) t += fmt::format("  |  {}x ship", S.shipFeel);
+    if (A.feelActive && userPlaying()) t += "  |  " + A.feelName;
     if (A.shipAssist) t += "  |  Ship assist";
     if (A.frozen) t += "  |  FROZEN (step key moves 1 tick)";
     if (t != A.lastStatus) {
@@ -2337,7 +2747,14 @@ static void setupAssists(PlayLayer* pl) {
     A.fly[0] = A.fly[1] = FlyState{};
     A.userHeld[0] = A.userHeld[1] = false;
     A.presses.clear();
-    A.spamActive = false;
+    A.wc = WaveControl{};
+    A.sc = SwingControl{};
+    A.late[0] = A.late[1] = LateClick{};
+    A.guardPress[0] = A.guardPress[1] = -1000;
+    A.guardSwallow[0] = A.guardSwallow[1] = false;
+    A.lateLogged = false;
+    A.feelDv[0] = A.feelDv[1] = 0.f;
+    A.feelSamples[0] = A.feelSamples[1] = 0;
     A.snapActive = false;
     A.snapChanges = 0;
     A.feelActive = false;
@@ -2379,12 +2796,33 @@ static bool botAllowed(PlayLayer* pl) {
     return pl && !pl->m_isPlatformer && !pl->m_isPracticeMode && pl->m_player1 && pl->m_player2;
 }
 
+// Double-click guard: in ball and spider, a second press right after the last one is dropped
+// (and its release with it), so a double click doesn't flip or teleport you twice.
+static bool guardSwallows(PlayLayer* pl, int who, bool down) {
+    if (!down) {
+        if (!A.guardSwallow[who]) return false;
+        A.guardSwallow[who] = false;
+        return true;
+    }
+    if (A.userHeld[who] || !userPlaying() || S.doubleGuard <= 0) return false;
+    auto p = who == 0 ? pl->m_player1 : pl->m_player2;
+    if (!p) return false;
+    auto m = gamemode(p);
+    if (m != Gm::Ball && m != Gm::Spider) return false;
+    if (A.tick - A.guardPress[who] <= S.doubleGuard) {
+        A.guardSwallow[who] = true;
+        return true;
+    }
+    A.guardPress[who] = A.tick;
+    return false;
+}
+
 static bool blocksUserInput(GJBaseGameLayer* gl) {
     auto pl = PlayLayer::get();
     if (!pl || static_cast<GJBaseGameLayer*>(pl) != gl) return false;
     if (g_mode == Mode::Solving) return true;
     if (g_mode == Mode::Idle && A.straightHeld && anyFlying(pl)) return true;
-    if (g_mode == Mode::Idle && (A.spamActive || A.shipAssist || A.snapActive)) return true;
+    if (g_mode == Mode::Idle && (A.wc.active || A.sc.active || A.shipAssist || A.snapActive)) return true;
     return g_active && S.blockClicks && g_mode == Mode::Playing;
 }
 
@@ -2409,6 +2847,7 @@ static void onLevelLoaded(PlayLayer* pl) {
     g_key = levelKey(pl);
     g_haveRun = S.saveRuns && loadRun();
     setupAssists(pl);
+    indexWalls(pl);
     if (S.clickSounds || S.clickYours) loadClicks(); // picks up new files in the config folder
     log::info("level {} loaded, bot is {}, {}", g_key, g_active ? "on" : "off", g_haveRun ? "saved run found" : "no saved run");
 }
@@ -2416,6 +2855,7 @@ static void onLevelLoaded(PlayLayer* pl) {
 static void onLevelExit() {
     wantOthersPaused(false);
     leaveAssists();
+    g_walls.clear();
     if (g_mode == Mode::Solving) endSolveUI();
     g_solver.reset();
     g_mode = Mode::Idle;
@@ -2560,9 +3000,13 @@ class $modify(APGameLayer, GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         bool mine = pl && static_cast<GJBaseGameLayer*>(pl) == this;
         if (mine && !isHalfTick) {
+            bool swingPress = ap::A.late[0].fresh;
+            ap::tickStep();
+            ap::lateClickStep(pl);
             ap::straightFlyStep(pl);
-            ap::waveSpamStep(pl);
+            ap::waveControlStep(pl);
             ap::waveSnapStep(pl);
+            ap::swingControlStep(pl, swingPress);
             ap::shipSpamStep(pl);
             ap::leniencyStep(pl);
         }
@@ -2576,6 +3020,15 @@ class $modify(APGameLayer, GJBaseGameLayer) {
         if (button == 1) {
             auto pl = PlayLayer::get();
             bool split = pl && ap::twoPlayer(pl);
+            int who = split && !isPlayer1 ? 1 : 0;
+            if (pl && static_cast<GJBaseGameLayer*>(pl) == this && ap::guardSwallows(pl, who, down)) return;
+            if (pl && down && !ap::A.userHeld[who]) {
+                for (int i = 0; i < 2; ++i) {
+                    if (split && i != who) continue;
+                    ap::A.late[i].fresh = true;
+                    ap::A.late[i].pressTick = ap::A.tick;
+                }
+            }
             if (pl && ap::S.clickYours && ap::g_mode == ap::Mode::Idle && down != ap::A.userHeld[split && !isPlayer1 ? 1 : 0]) {
                 ap::playClick(down);
             }
