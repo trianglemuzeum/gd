@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.10.0",
+	"version": "v2.11.0",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave control, 4x feel for ship, UFO and swing, swing control, late and early click forgiveness, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
@@ -40,13 +40,24 @@
 				"Off"
 			]
 		},
-		"wave-zigzag": {
+		"wave-look": {
+			"type": "string",
+			"name": "Wave control look",
+			"description": "<cy>Even</c>: zig-zags at the speed you spam, all the same size, in a straight line at the angle you steer, like a really consistent player. <cy>Human</c>: the same with a little natural unevenness. <cy>Tiny</c>: the smallest zig-zags the game allows, nearly a straight line.",
+			"default": "Even",
+			"one-of": [
+				"Even",
+				"Human",
+				"Tiny"
+			]
+		},
+		"wave-zig-size": {
 			"type": "int",
 			"name": "Wave control zig-zag size (ticks)",
-			"description": "For Wave control: how many ticks each zig-zag goes before turning. 1 is the tightest, 2 looks like a fast mini wave, higher is bigger and slower.",
-			"default": 2,
-			"min": 1,
-			"max": 6
+			"description": "For Wave control: how many ticks each zig (and each zag) lasts. 0 matches how fast you spam (15 clicks a second is about 8). Tight or sloped tunnels use smaller ones when they have to.",
+			"default": 0,
+			"min": 0,
+			"max": 12
 		},
 		"tunnel-guide": {
 			"type": "bool",
