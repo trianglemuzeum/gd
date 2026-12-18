@@ -1882,6 +1882,7 @@ struct WaveControl {
     bool followUser = false;     // what your button was when that started
     int toothLen = 0;            // length of the current zig or zag
     float midOff = 0.f;          // how far off the line it was halfway through the last one (in ticks)
+    float lockTooth = 0.f;       // Even: the zig-zag size in use, steady until your speed clearly changes
 };
 
 // Swing control: same idea for swing, on its up-and-down speed.
@@ -2196,21 +2197,113 @@ static float guideWave(PlayerObject* p, WaveControl& w, float aim, bool spamming
     return aim;
 }
 
-// Which way a tight tunnel ahead goes, as up/down movement per tick (world units), so the
-// zig-zags can follow it. Inside a tunnel: from its middle here to its middle 8 ticks ahead.
-// Coming up to one: from where the wave is to the middle of the entrance. False outside tunnels.
-static bool tunnelDirection(PlayerObject* p, WaveControl const& w, float& perTick) {
-    if (g_walls.empty() || w.dx <= 0.f) return false;
-    constexpr float kTight = 150.f; // same as the guide: gaps narrower than 5 blocks
+// Gap lock (the tunnel guide for Even and Human): looks up to 48 ticks ahead, finds the openings
+// between walls at each step, and picks the one closest to where your zig-zags are heading, so
+// it locks on to the gap you're spamming toward even when it's higher or lower than you are now.
+// The openings it keeps narrow a range of angles that still gets the whole zig-zag (not just its
+// middle) through every one of them; `v` is the angle to fly, as up/down movement per tick.
+// Returns false when nothing ahead is a tight opening (walls on both sides, under 5 blocks).
+static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float prefV, float amp, float& v) {
+    if (g_walls.empty() || w.dx <= 0.f || w.speed <= 0.f) return false;
+    constexpr float kTight = 150.f;
+    constexpr int kAhead = 48, kStep = 3;
     auto const& box = p->getObjectRect();
     float half = std::max(2.f, box.size.height * 0.5f);
-    float x = p->getPositionX(), y = p->getPositionY();
+    float halfW = std::max(2.f, box.size.width * 0.5f);
+    float x = p->getPositionX();
     float dir = p->m_isGoingLeft ? -1.f : 1.f;
-    auto now = wallsAt(x, y, half, kTight);
-    auto ahead = wallsAt(x + dir * w.dx * 8.f, y, half, kTight);
-    if (ahead.ceil - ahead.floor > kTight) return false;
-    float from = now.ceil - now.floor <= kTight ? (now.floor + now.ceil) * 0.5f : y;
-    perTick = ((ahead.floor + ahead.ceil) * 0.5f - from) / 8.f;
+    float reachAll = w.speed * (float)kAhead + kTight;
+    // everything that could be in the way over the whole look-ahead, gathered once
+    static std::vector<GameObject*> near;
+    near.clear();
+    float x0 = std::min(x, x + dir * w.dx * (float)kAhead) - halfW, x1 = std::max(x, x + dir * w.dx * (float)kAhead) + halfW;
+    for (int b = (int)std::floor(x0 / kStrip) - 1; b <= (int)std::floor(x1 / kStrip) + 1; ++b) {
+        auto it = g_walls.find(b);
+        if (it == g_walls.end()) continue;
+        for (auto obj : it->second) {
+            if (obj->m_isGroupDisabled) continue;
+            auto const& r = obj->getObjectRect();
+            if (r.getMaxX() < x0 || r.getMinX() > x1) continue;
+            if (r.getMaxY() < yc - reachAll || r.getMinY() > yc + reachAll) continue;
+            near.push_back(obj);
+        }
+    }
+    if (near.empty()) return false;
+    std::sort(near.begin(), near.end()); // long objects sit in several strips: keep each once
+    near.erase(std::unique(near.begin(), near.end()), near.end());
+    static std::vector<std::pair<float, float>> blocks;
+    float vLo = -w.speed, vHi = w.speed;
+    bool tight = false;
+    for (int k = kStep; k <= kAhead; k += kStep) {
+        float cx = x + dir * w.dx * (float)k;
+        float reachLo = yc + vLo * (float)k, reachHi = yc + vHi * (float)k;
+        float winLo = reachLo - kTight, winHi = reachHi + kTight;
+        blocks.clear();
+        for (auto obj : near) {
+            auto const& r = obj->getObjectRect();
+            if (r.getMaxX() < cx - halfW || r.getMinX() > cx + halfW) continue;
+            float lo = r.getMinY(), hi = r.getMaxY();
+            if (obj->m_objectType == GameObjectType::Slope) {
+                float sa = (float)obj->slopeYPos(std::clamp(cx - halfW, r.getMinX(), r.getMaxX()));
+                float sb = (float)obj->slopeYPos(std::clamp(cx + halfW, r.getMinX(), r.getMaxX()));
+                if (obj->slopeFloorTop()) hi = std::clamp(std::max(sa, sb), lo, hi); // solid under the slope
+                else lo = std::clamp(std::min(sa, sb), lo, hi);                      // solid over it
+            }
+            if (hi < winLo || lo > winHi) continue;
+            blocks.push_back({ lo, hi });
+        }
+        std::sort(blocks.begin(), blocks.end());
+        // the openings between the blocks; pick the reachable one nearest where you're heading
+        float want = yc + prefV * (float)k;
+        float bestLo = 0.f, bestHi = 0.f, bestDist = 1e9f;
+        bool found = false, bestBounded = false;
+        float bestGap = 0.f;
+        float from = winLo;
+        size_t i = 0;
+        while (true) {
+            float to = winHi;
+            bool bottom = from > winLo, top = false;
+            float nextFrom = winHi;
+            if (i < blocks.size()) {
+                to = std::min(winHi, blocks[i].first);
+                top = blocks[i].first < winHi;
+                nextFrom = blocks[i].second;
+                ++i;
+                while (i < blocks.size() && blocks[i].first <= nextFrom) nextFrom = std::max(nextFrom, blocks[i++].second);
+            }
+            if (to > from) {
+                float lo = from + half + amp + 1.f, hi = to - half - amp - 1.f; // room for your zig-zags
+                if (hi < lo) {
+                    lo = from + half + 1.f; // too tight for them: at least keep the line in the middle
+                    hi = to - half - 1.f;
+                    if (hi < lo) lo = hi = (from + to) * 0.5f;
+                }
+                if (to - from > 2.f * half && hi >= reachLo && lo <= reachHi) {
+                    float d = want < lo ? lo - want : want > hi ? want - hi : 0.f;
+                    if (d < bestDist) {
+                        bestDist = d;
+                        bestLo = lo;
+                        bestHi = hi;
+                        bestBounded = bottom && top;
+                        bestGap = to - from;
+                        found = true;
+                    }
+                }
+            }
+            if (nextFrom >= winHi || (i >= blocks.size() && to >= winHi)) break;
+            from = std::max(from, nextFrom);
+        }
+        if (!found) break; // no way through from here: keep what's planned so far
+        if (bestBounded && bestGap <= kTight) tight = true;
+        float lo = std::max(vLo, (bestLo - yc) / (float)k), hi = std::min(vHi, (bestHi - yc) / (float)k);
+        if (lo > hi) break;
+        vLo = lo;
+        vHi = hi;
+    }
+    if (!tight) return false;
+    // your angle whenever it gets through, else the nearest one that does, a little in from the edge
+    float margin = std::min(0.25f * (vHi - vLo), 0.15f * w.speed);
+    v = std::clamp(prefV, vLo + margin, vHi - margin);
     return true;
 }
 
@@ -2342,17 +2435,32 @@ static void waveControlStep(PlayLayer* pl) {
             w.steer = std::abs(wanted) < 0.2f ? 0.f : std::clamp(step, -1.f, 1.f);
         }
         float steer = w.steer;
-        // In a tight tunnel the tunnel sets the angle instead: same zig-zags at your speed, only
-        // split between up and down so they follow it. No clicks of its own.
+        // how long one zig (or zag) is: your setting, or half of one of your clicks. For Even it's a
+        // whole number of ticks and only changes when your speed clearly does, so every zig-zag
+        // is the same size instead of following each click's little wobble.
+        float tooth = S.waveZig > 0 ? (float)S.waveZig : std::clamp((w.avgPress + w.avgGap) * 0.5f, 2.f, 12.f);
+        if (S.waveZig <= 0 && S.waveLook == 0) {
+            if (w.lockTooth <= 0.f || std::abs(tooth - w.lockTooth) > 0.12f * w.lockTooth + 0.5f)
+                w.lockTooth = std::max(2.f, std::round(tooth));
+            tooth = w.lockTooth;
+        }
+        // In a tight spot the tunnel guide sets the angle instead: the same zig-zags at your speed,
+        // only split between up and down so they go through the gap. No clicks of its own.
         float tunnelV = 0.f;
-        bool tunnel = S.tunnelGuide && S.waveLook != 2 && w.speed > 0.f && tunnelDirection(p, w, tunnelV);
-        if (tunnel) steer = std::clamp(tunnelV * g / w.speed, -1.f, 1.f);
+        bool tunnel = false;
+        if (S.tunnelGuide && S.waveLook != 2 && w.speed > 0.f) {
+            float amp = 0.5f * tooth * w.speed; // how far a zig-zag swings either side of its line
+            float yc = std::clamp(w.aimY, y - amp - 2.f, y + amp + 2.f);
+            tunnel = planGaps(p, w, yc, steer * g * w.speed, amp, tunnelV);
+            if (tunnel) {
+                steer = std::clamp(tunnelV * g / w.speed, -1.f, 1.f);
+                w.aimY = yc;
+            }
+        }
         w.aimY += steer * g * w.speed;
         w.aimY = std::clamp(w.aimY, y - 24.f, y + 24.f);
         aim = w.aimY;
-        if (S.tunnelGuide) aim = guideWave(p, w, aim, true, &tunnelCap);
-        // how long one zig (or zag) is: your setting, or half of one of your clicks
-        float tooth = S.waveZig > 0 ? (float)S.waveZig : std::clamp((w.avgPress + w.avgGap) * 0.5f, 2.f, 12.f);
+        if (S.tunnelGuide && S.waveLook == 2) aim = guideWave(p, w, aim, true, &tunnelCap);
         if (S.waveLook != 2 && w.speed > 0.f) {
             // Even (or Human): zigs and zags at the speed you spam, sized so the wave stays on the
             // line. Human adds a little natural unevenness and lets the line drift slightly.
@@ -2377,7 +2485,8 @@ static void waveControlStep(PlayLayer* pl) {
                     float share = (1.f + steer) * 0.5f;
                     if (human) share += (rnd01() - 0.5f) * 0.12f;
                     share = std::clamp(share, 0.f, 1.f);
-                    float fix = w.midOff * (tunnel ? 0.35f : 0.2f); // in a tunnel, back to the middle quicker
+                    // back onto the line: quicker for Even, quickest in a tight spot
+                    float fix = w.midOff * (tunnel ? 0.35f : human ? 0.2f : 0.3f);
                     w.midOff = 0.f;
                     float upLen = std::clamp(share * w.cycle + fix, 1.f, std::max(1.f, w.cycle - 1.f));
                     w.zigLen = upLen;
