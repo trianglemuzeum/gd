@@ -73,7 +73,8 @@ struct Settings {
     bool hitboxesOnDeath = false;
     int waveStyle = 2; // 0 off, 1 60fps snap, 2 wave control
     int snapFps = 60;
-    int waveZig = 2;
+    int waveZig = 0;       // zig-zag size in ticks, 0: match how fast you spam
+    int waveLook = 0;      // Wave control look: 0 even, 1 human (uneven, slight drift), 2 tiny
     bool tunnelGuide = true;
     int shipFeel = 4; // 0 off, else feels like 2x, 3x or 4x speed
     int ufoFeel = 4;
@@ -115,7 +116,9 @@ static void loadSettings() {
     auto waveStyle = mod->getSettingValue<std::string>("wave-assist");
     S.waveStyle = waveStyle == "Off" ? 0 : waveStyle == "60fps snap" ? 1 : 2;
     S.snapFps = std::clamp((int)mod->getSettingValue<int64_t>("wave-snap-fps"), 30, 120);
-    S.waveZig = std::clamp((int)mod->getSettingValue<int64_t>("wave-zigzag"), 1, 6);
+    S.waveZig = std::clamp((int)mod->getSettingValue<int64_t>("wave-zig-size"), 0, 12);
+    auto waveLook = mod->getSettingValue<std::string>("wave-look");
+    S.waveLook = waveLook == "Human" ? 1 : waveLook == "Tiny" ? 2 : 0;
     S.tunnelGuide = mod->getSettingValue<bool>("tunnel-guide");
     auto feelOf = [&](char const* key) {
         auto v = mod->getSettingValue<std::string>(key);
@@ -1861,6 +1864,15 @@ struct WaveControl {
     bool lastUser = false;
     bool out = false;            // what the wave is getting
     int dwell = 0;               // ticks since the wave last changed direction
+    // human look
+    int toothLeft = 0;           // ticks left in the current zig or zag
+    float cycle = 0.f;           // length of the current zig + zag
+    float wander = 0.f;          // slow drift off the line, so it isn't laser straight
+    float carry = 0.f;           // leftover part of a tick, so even zig-zags stay even
+    float steer = 0.f;           // the angle you're steering, in steps of an eighth
+    int intentRun = 0;           // how long the last hold or let-go on purpose lasted
+    int toothLen = 0;            // length of the current zig or zag
+    float midOff = 0.f;          // how far off the line it was halfway through the last one (in ticks)
 };
 
 // Swing control: same idea for swing, on its up-and-down speed.
@@ -2113,7 +2125,8 @@ static void stopWaveControl(PlayLayer* pl) {
 // Tunnel guide: in a tight tunnel, pull the line toward the middle (looking a little ahead so it
 // goes round bends and slopes) and never let the wave get closer to a wall than one zig-zag.
 // Returns the aim; `line` (the steered line) is pulled along with it while you spam.
-static float guideWave(PlayerObject* p, WaveControl& w, float aim, bool spamming) {
+// `cap` gets the biggest zig-zag (in ticks) that fits the tunnel, or stays 0 outside one.
+static float guideWave(PlayerObject* p, WaveControl& w, float aim, bool spamming, int* cap = nullptr) {
     if (g_walls.empty() || w.dx <= 0.f) return aim;
     constexpr float kTight = 150.f; // gaps narrower than 5 blocks count as a tunnel
     auto const& box = p->getObjectRect();
@@ -2124,7 +2137,15 @@ static float guideWave(PlayerObject* p, WaveControl& w, float aim, bool spamming
     auto ahead = wallsAt(x + dir * w.dx * 8.f, y, half, kTight);
     float gapNow = now.ceil - now.floor, gapAhead = ahead.ceil - ahead.floor;
     if (gapNow > kTight && gapAhead > kTight) return aim;
-    float margin = half + w.speed * (float)(S.waveZig + 1);
+    if (cap && w.speed > 0.f) {
+        // zig-zags must fit the free space, and stay small where the tunnel bends or slopes
+        float freeSpace = std::min(gapNow, gapAhead) - 2.f * half;
+        int fit = std::max(1, (int)std::floor(freeSpace * 0.35f / w.speed));
+        float bend = std::abs((ahead.floor + ahead.ceil) * 0.5f - (now.floor + now.ceil) * 0.5f) / 8.f;
+        if (gapNow <= kTight && gapAhead <= kTight && bend > 0.25f * w.speed) fit = std::min(fit, 2);
+        *cap = fit;
+    }
+    float margin = half + w.speed * 2.f;
     if (spamming && gapNow <= kTight && gapAhead <= kTight) {
         float mid = 0.4f * (now.floor + now.ceil) * 0.5f + 0.6f * (ahead.floor + ahead.ceil) * 0.5f;
         float gap = std::min(gapNow, gapAhead);
@@ -2182,14 +2203,14 @@ static void waveControlStep(PlayLayer* pl) {
     if (user != w.lastUser) {
         int len = A.tick - w.runStart;
         if (w.lastUser) {
-            // a press just ended
-            w.pressLen = len <= holdLimit ? len : 0;
+            // a press just ended (a long one still tells the angle if clicking goes on after it)
+            w.pressLen = len <= 40 ? len : 0;
             if (len <= 40) w.avgPress = w.avgPress * 0.7f + (float)len * 0.3f;
         }
         else {
             // a let-go just ended: one whole click (press + let-go) is done
             if (len <= 40) w.avgGap = w.avgGap * 0.7f + (float)len * 0.3f;
-            if (len <= gapLimit && w.pressLen > 0 && w.intent == 0) {
+            if (len <= gapLimit && w.pressLen > 0) {
                 float share = (float)w.pressLen / (float)(w.pressLen + len);
                 w.duty += (share - w.duty) * (w.clicks < 3 ? 0.6f : 0.35f); // quicker for the first clicks
                 ++w.clicks;
@@ -2201,33 +2222,100 @@ static void waveControlStep(PlayLayer* pl) {
     }
     int run = A.tick - w.runStart;
     int intentNow = run > (user ? holdLimit : gapLimit) ? (user ? 1 : -1) : 0;
+    if (intentNow != 0) w.intentRun = run;
     float g = p->m_isUpsideDown ? -1.f : 1.f; // holding moves against gravity
     float aim;
+    int tunnelCap = 0;
     if (intentNow != 0) {
         // holding or letting go on purpose: straight along the diagonal
         w.intent = intentNow;
         w.aimY = y;
         aim = y + (float)intentNow * g * w.speed * 6.f;
-        if (S.tunnelGuide) aim = guideWave(p, w, aim, false);
+        if (S.tunnelGuide) aim = guideWave(p, w, aim, false, &tunnelCap);
     }
     else {
         if (w.intent != 0) {
             // back to clicking: start a fresh line here, flat until your clicks say otherwise
             w.intent = 0;
             w.aimY = y;
-            w.duty = 0.5f;
-            w.clicks = 0;
+            w.toothLeft = 0;
+            w.out = !user; // the first zig goes the way you just clicked
+            w.cycle = 0.f;
+            w.carry = 0.f;
+            w.midOff = 0.f;
+            if (w.intentRun > 2 * std::max(holdLimit, gapLimit)) {
+                // after a long hold or let-go: start flat until your clicks say otherwise
+                w.duty = 0.5f;
+                w.clicks = 0;
+                w.steer = 0.f;
+            }
         }
-        float steer = 2.f * w.duty - 1.f; // -1 straight down .. 1 straight up
-        if (std::abs(steer) < 0.2f) steer = 0.f; // nearly even clicks: flat
+        // the angle: -1 straight down .. 1 straight up, in steps of an eighth so it holds steady (it
+        // only moves to another step once your clicks clearly ask for it); nearly even clicks: flat
+        float wanted = 2.f * w.duty - 1.f;
+        if (std::abs(wanted - w.steer) > 0.09f) {
+            float step = std::round(wanted * 8.f) / 8.f;
+            w.steer = std::abs(wanted) < 0.2f ? 0.f : std::clamp(step, -1.f, 1.f);
+        }
+        float steer = w.steer;
         w.aimY += steer * g * w.speed;
         w.aimY = std::clamp(w.aimY, y - 24.f, y + 24.f);
         aim = w.aimY;
-        if (S.tunnelGuide) aim = guideWave(p, w, aim, true);
+        if (S.tunnelGuide) aim = guideWave(p, w, aim, true, &tunnelCap);
+        // how long one zig (or zag) is: your setting, or half of one of your clicks
+        float tooth = S.waveZig > 0 ? (float)S.waveZig : std::clamp((w.avgPress + w.avgGap) * 0.5f, 2.f, 12.f);
+        if (S.waveLook != 2 && w.speed > 0.f && tunnelCap == 0) {
+            // Even (or Human): zigs and zags at the speed you spam, sized so the wave stays on the
+            // line. Human adds a little natural unevenness and lets the line drift slightly.
+            bool human = S.waveLook == 1;
+            if (w.toothLeft <= 0) {
+                bool up = !w.out;
+                float base = 2.f * tooth;
+                if (up || w.cycle <= 0.f) {
+                    if (human) {
+                        float jitter = 0.6f + 0.9f * rnd01(); // this click 40% shorter to 50% longer
+                        w.cycle = w.cycle > 0.f ? 0.3f * w.cycle + 0.7f * base * jitter : base * jitter;
+                        w.wander = w.wander * 0.85f + (rnd01() - 0.5f) * 0.6f * w.speed;
+                    }
+                    else {
+                        w.cycle = base;
+                        w.wander = 0.f;
+                    }
+                }
+                float share = (1.f + steer) * 0.5f;
+                if (human) share += (rnd01() - 0.5f) * 0.12f;
+                share = std::clamp(share, 0.f, 1.f);
+                // halfway through a zig or zag an even zig-zag is right on the line, so that's where
+                // to measure how far off it is; correct a quarter of it per zig or zag
+                float behind = w.midOff;
+                w.midOff = 0.f;
+                float len = up ? share * w.cycle + behind * 0.25f : (1.f - share) * w.cycle - behind * 0.25f;
+                if (human) len *= 0.85f + 0.3f * rnd01();
+                len = std::clamp(len, 1.f, base * 1.5f);
+                int ticks = (int)std::floor(len + w.carry);
+                w.carry = std::clamp(len + w.carry - (float)ticks, 0.f, 0.999f);
+                w.toothLeft = std::max(1, ticks);
+                w.toothLen = w.toothLeft;
+                w.out = up;
+                w.dwell = 0;
+            }
+            if (w.toothLeft == w.toothLen - w.toothLen / 2) w.midOff = ((aim + w.wander) - y) * g / w.speed;
+            --w.toothLeft;
+            setButton(p, w.out);
+            if (dualOn(pl)) setButton(pl->m_player2, w.out);
+            return;
+        }
     }
+    w.toothLeft = 0;
+    w.cycle = 0.f;
+    // Tiny, a tunnel, or a hold / let-go on purpose: follow the line tick by tick
     bool want = (aim - y) * g > 0.f;
     ++w.dwell;
-    if (want != w.out && w.dwell >= S.waveZig) {
+    int zig = S.waveLook == 2 ? (S.waveZig > 0 ? S.waveZig : 1)
+                              : (S.waveZig > 0 ? S.waveZig : (int)std::lround(std::clamp((w.avgPress + w.avgGap) * 0.5f, 2.f, 12.f)));
+    if (tunnelCap > 0) zig = std::min(zig, tunnelCap);
+    if (w.intent != 0) zig = 1; // a hold or let-go on purpose turns straight away
+    if (want != w.out && w.dwell >= zig) {
         w.out = want;
         w.dwell = 0;
     }
