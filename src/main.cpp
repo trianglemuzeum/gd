@@ -1871,6 +1871,8 @@ struct WaveControl {
     float carry = 0.f;           // leftover part of a tick, so even zig-zags stay even
     float steer = 0.f;           // the angle you're steering, in steps of an eighth
     int intentRun = 0;           // how long the last hold or let-go on purpose lasted
+    bool follow = false;         // just after a hold or let-go: follow your button until you click again
+    bool followUser = false;     // what your button was when that started
     int toothLen = 0;            // length of the current zig or zag
     float midOff = 0.f;          // how far off the line it was halfway through the last one (in ticks)
 };
@@ -2236,6 +2238,7 @@ static void waveControlStep(PlayLayer* pl) {
     else {
         if (w.intent != 0) {
             // back to clicking: start a fresh line here, flat until your clicks say otherwise
+            bool afterTurn = w.intent != 2; // 2: the wave part just started
             w.intent = 0;
             w.aimY = y;
             w.toothLeft = 0;
@@ -2249,6 +2252,29 @@ static void waveControlStep(PlayLayer* pl) {
                 w.clicks = 0;
                 w.steer = 0.f;
             }
+            // You just let go of a hold (or pressed after a let-go). Until you click again it can't
+            // tell spam from a turn, so the wave simply goes the way your button says.
+            w.follow = afterTurn;
+            w.followUser = user;
+        }
+        if (w.follow) {
+            if (user == w.followUser) {
+                w.out = user;
+                w.aimY = y;
+                w.dwell = 0;
+                setButton(p, w.out);
+                if (dualOn(pl)) setButton(pl->m_player2, w.out);
+                return;
+            }
+            // you clicked again: you're spamming, start the zig-zags from here, your way first
+            w.follow = false;
+            w.aimY = y;
+            w.toothLeft = 0;
+            w.out = !user;
+            w.cycle = 0.f;
+            w.carry = 0.f;
+            w.midOff = 0.f;
+            w.dwell = S.waveZig + 12; // free to turn right away
         }
         // the angle: -1 straight down .. 1 straight up, in steps of an eighth so it holds steady (it
         // only moves to another step once your clicks clearly ask for it); nearly even clicks: flat
