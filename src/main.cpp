@@ -2214,8 +2214,8 @@ static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float pref
     float dir = p->m_isGoingLeft ? -1.f : 1.f;
     float reachAll = w.speed * (float)kAhead + kTight;
     // everything that could be in the way over the whole look-ahead, gathered once
-    static std::vector<GameObject*> near;
-    near.clear();
+    static std::vector<GameObject*> nearby;
+    nearby.clear();
     float x0 = std::min(x, x + dir * w.dx * (float)kAhead) - halfW, x1 = std::max(x, x + dir * w.dx * (float)kAhead) + halfW;
     for (int b = (int)std::floor(x0 / kStrip) - 1; b <= (int)std::floor(x1 / kStrip) + 1; ++b) {
         auto it = g_walls.find(b);
@@ -2225,12 +2225,12 @@ static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float pref
             auto const& r = obj->getObjectRect();
             if (r.getMaxX() < x0 || r.getMinX() > x1) continue;
             if (r.getMaxY() < yc - reachAll || r.getMinY() > yc + reachAll) continue;
-            near.push_back(obj);
+            nearby.push_back(obj);
         }
     }
-    if (near.empty()) return false;
-    std::sort(near.begin(), near.end()); // long objects sit in several strips: keep each once
-    near.erase(std::unique(near.begin(), near.end()), near.end());
+    if (nearby.empty()) return false;
+    std::sort(nearby.begin(), nearby.end()); // long objects sit in several strips: keep each once
+    nearby.erase(std::unique(nearby.begin(), nearby.end()), nearby.end());
     static std::vector<std::pair<float, float>> blocks;
     float vLo = -w.speed, vHi = w.speed;
     bool tight = false;
@@ -2239,7 +2239,7 @@ static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float pref
         float reachLo = yc + vLo * (float)k, reachHi = yc + vHi * (float)k;
         float winLo = reachLo - kTight, winHi = reachHi + kTight;
         blocks.clear();
-        for (auto obj : near) {
+        for (auto obj : nearby) {
             auto const& r = obj->getObjectRect();
             if (r.getMaxX() < cx - halfW || r.getMinX() > cx + halfW) continue;
             float lo = r.getMinY(), hi = r.getMaxY();
