@@ -1885,8 +1885,10 @@ struct WaveControl {
     float lockTooth = 0.f;       // Even: the zig-zag size in use, steady until your speed clearly changes
     int lateTurn = 0;            // ticks a turn has been put off because it would hit a wall
     bool pass = false;           // Gap lock on your own clicks (slower than the spam setting)
-    int save = -1;               // Gap lock flying the other way to miss a wall: 1 holding, 0 not
+    int save = -1;               // Gap lock nudging your press or let-go: the way it's going instead (1 holding)
     int saveRun = 0;             // how long it has been doing that
+    bool nudged = false;         // already nudged since your button (or the zig-zag) last changed
+    bool lastWant = false;
 };
 
 // Swing control: same idea for swing, on its up-and-down speed.
@@ -2314,42 +2316,49 @@ static bool gatherNearby(PlayerObject* p, WaveControl const& w, float yRef) {
     return true;
 }
 
-// Gap lock's route: follows the open space ahead, step by step (never through a wall, and only to
+// Gap lock's map: follows the open space ahead, step by step (never through a wall, and only to
 // heights the wave can reach in time, moving at most `speed` up or down a tick), up to 96 ticks
-// ahead. Of all the ways through, it takes the one whose narrowest point is the widest, so it goes
-// for the biggest gap that's sure to fit rather than a tight one it might clip. Only when two ways
-// are about as wide does it take the one nearer where you're heading (`prefV`, up/down per tick).
-// Fills `route` with the open span it goes through every 3 ticks; true if any of them is tight
-// (walls on both sides, under 5 blocks). Uses the walls gatherNearby collected.
+// ahead, keeping every way through. The route is the way through to the gap you're heading for
+// (`prefV`, up/down per tick), out of the ways that have room `need` around the wave at their
+// narrowest point, so it never picks a gap your zig-zags won't fit. Only if none has that room
+// does it take the widest. Fills `route` with the open span it goes through every 3 ticks; true if
+// any of them is tight (walls on both sides, under 5 blocks). Uses the walls gatherNearby collected.
 struct RouteStep {
     int k;          // ticks ahead
     float from, to; // the open span there
     bool walled;
 };
 
-static bool routeGaps(PlayerObject* p, WaveControl const& w, float prefV, std::vector<RouteStep>& route) {
+constexpr int kGapCols = kGapAhead / kGapStep + 1;
+struct GapNode {
+    float from, to;
+    bool walled;
+    float rLo, rHi;  // heights the wave's middle can be at here, on the way it came
+    float neck;      // room left around the wave at the narrowest point so far
+    int prev;        // the previous step on that way
+    uint32_t joined; // which open spans one step back join up with this one
+};
+static std::array<std::vector<GapNode>, kGapCols> g_cols; // the map, as of the last routeGaps
+static int g_lastCol = 0;                                 // how far it reaches
+
+static bool routeGaps(PlayerObject* p, WaveControl const& w, float prefV, float need, std::vector<RouteStep>& route) {
     route.clear();
+    for (auto& c : g_cols) c.clear();
+    g_lastCol = 0;
     if (g_nearby.empty()) return false;
-    constexpr int kCols = kGapAhead / kGapStep + 1;
+    constexpr int kCols = kGapCols;
     auto const& box = p->getObjectRect();
     float half = std::max(2.f, box.size.height * 0.5f);
     float halfW = std::max(2.f, box.size.width * 0.5f);
     float x = p->getPositionX(), y = p->getPositionY();
     float dir = p->m_isGoingLeft ? -1.f : 1.f;
-    struct Node {
-        float from, to;
-        bool walled;
-        float rLo, rHi; // heights the wave's middle can be at here, on the way it came
-        float neck;     // room left around the wave at the narrowest point so far
-        int prev;
-    };
-    static std::array<std::vector<Node>, kCols> cols;
+    using Node = GapNode;
+    auto& cols = g_cols;
     static std::vector<std::pair<float, float>> blocks;
     static std::vector<OpenSpan> spans;
-    for (auto& c : cols) c.clear();
     blockedAt(g_nearby, x, halfW, y - kGapTight, y + kGapTight, blocks);
     openAt(blocks, y - kGapTight, y + kGapTight, spans);
-    Node start{ y - half, y + half, false, y, y, 0.f, -1 };
+    Node start{ y - half, y + half, false, y, y, 0.f, -1, 0u };
     for (auto const& sp : spans) {
         if (sp.from <= y && sp.to >= y) {
             start.from = sp.from;
@@ -2374,13 +2383,14 @@ static bool routeGaps(PlayerObject* p, WaveControl const& w, float prefV, std::v
         openAt(blocks, winLo, winHi, spans);
         for (auto const& sp : spans) {
             if (sp.to - sp.from <= 2.f * half) continue; // the wave doesn't fit
-            Node best{ sp.from, sp.to, sp.walled, 0.f, 0.f, -1e9f, -1 };
-            for (int i = 0; i < (int)cols[c - 1].size(); ++i) {
+            Node best{ sp.from, sp.to, sp.walled, 0.f, 0.f, -1e9f, -1, 0u };
+            for (int i = 0; i < (int)cols[c - 1].size() && i < 32; ++i) {
                 auto const& pn = cols[c - 1][i];
                 // joined up with that span (room for the wave between them) and reachable in time
                 if (std::min(sp.to, pn.to) - std::max(sp.from, pn.from) < 2.f * half) continue;
                 float rl = std::max(pn.rLo - step, sp.from + half), rh = std::min(pn.rHi + step, sp.to - half);
                 if (rh < rl) continue;
+                best.joined |= 1u << i;
                 float neck = std::min(pn.neck, sp.to - sp.from - 2.f * half);
                 if (neck > best.neck) {
                     best.neck = neck;
@@ -2394,18 +2404,24 @@ static bool routeGaps(PlayerObject* p, WaveControl const& w, float prefV, std::v
         if (cols[c].empty()) break; // nothing gets through past here
         last = c;
     }
-    // the widest way as far as it can see; about as wide (within 10%): the one nearer your heading
+    g_lastCol = last;
+    // the way to the gap you're heading for, of those with room for you; none has: the widest
     float bestNeck = -1e9f;
-    for (auto const& n : cols[last]) bestNeck = std::max(bestNeck, n.neck);
+    bool anyFits = false;
+    for (auto const& n : cols[last]) {
+        bestNeck = std::max(bestNeck, n.neck);
+        anyFits = anyFits || n.neck >= need;
+    }
     float want = y + prefV * (float)(last * kGapStep);
     int pick = -1;
-    float pickDist = 1e9f;
+    float pickDist = 1e9f, pickNeck = -1e9f;
     for (int i = 0; i < (int)cols[last].size(); ++i) {
         auto const& n = cols[last][i];
-        if (n.neck < bestNeck - std::max(3.f, 0.1f * std::abs(bestNeck))) continue;
+        if (anyFits ? n.neck < need : n.neck < bestNeck) continue;
         float d = want < n.rLo ? n.rLo - want : want > n.rHi ? want - n.rHi : 0.f;
-        if (d < pickDist) {
-            pickDist = d;
+        if (d < pickDist - 2.f || (d <= pickDist + 2.f && n.neck > pickNeck)) {
+            pickDist = std::min(pickDist, d);
+            pickNeck = n.neck;
             pick = i;
         }
     }
@@ -2426,7 +2442,7 @@ static bool routeGaps(PlayerObject* p, WaveControl const& w, float prefV, std::v
 static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float prefV, float amp, float& v) {
     if (!gatherNearby(p, w, yc)) return false;
     static std::vector<RouteStep> route;
-    if (!routeGaps(p, w, prefV, route)) return false;
+    if (!routeGaps(p, w, prefV, 2.f * amp + 2.f, route)) return false;
     auto const& box = p->getObjectRect();
     float half = std::max(2.f, box.size.height * 0.5f);
     float vLo = -w.speed, vHi = w.speed;
@@ -2493,74 +2509,99 @@ static int ticksToHit(PlayerObject* p, WaveControl const& w, bool hold, int n, f
     return n + 1;
 }
 
-// Gap lock's map for the timing fix: where the wave's middle can be k ticks from now along the
-// route (see routeGaps). True if anything on the way is tight.
-struct GapStep {
-    int k;
-    float lo, hi;
-};
-static std::vector<GapStep> g_chain;
-
+// Gap lock's map for the timing fix (see routeGaps). True if anything on the way is tight.
 static bool traceGaps(PlayerObject* p, WaveControl const& w, float prefV) {
-    g_chain.clear();
-    if (!gatherNearby(p, w, p->getPositionY())) return false;
+    if (!gatherNearby(p, w, p->getPositionY())) {
+        for (auto& c : g_cols) c.clear();
+        g_lastCol = 0;
+        return false;
+    }
     static std::vector<RouteStep> route;
-    bool tight = routeGaps(p, w, prefV, route);
-    auto const& box = p->getObjectRect();
-    float half = std::max(2.f, box.size.height * 0.5f);
-    for (auto const& st : route) g_chain.push_back({ st.k, st.from + half + 0.5f, st.to - half - 0.5f });
-    return tight;
+    return routeGaps(p, w, prefV, 1.f, route);
 }
 
-// Can the wave still make it through the way ahead if it goes straight on (holding or not) for
-// m more ticks? (After that it may go any way it likes.) Uses g_chain from traceGaps this tick.
+// Can the wave still get through what's ahead, by ANY way on the map, if it goes straight on
+// (holding or not) for about m more ticks? (After that it may go any way it likes.) Only when
+// this says no does the timing fix step in, so it never pushes you toward a gap of its choosing.
 static bool gapViable(PlayerObject* p, WaveControl const& w, bool hold, int m) {
-    if (ticksToHit(p, w, hold, m, 0.f) <= m) return false;
+    int cm = std::max(1, (m + kGapStep - 1) / kGapStep); // the first map step at or after m ticks
+    int ticks = cm * kGapStep;
+    if (ticksToHit(p, w, hold, ticks, 0.f) <= ticks) return false;
+    if (cm > g_lastCol) return true; // past what's mapped: nothing more to check
+    auto const& box = p->getObjectRect();
+    float half = std::max(2.f, box.size.height * 0.5f);
     float g = p->m_isUpsideDown ? -1.f : 1.f;
-    float dy = (hold ? 1.f : -1.f) * g * w.speed;
-    float y = p->getPositionY();
-    float lo = y + dy * (float)m, hi = lo;
-    int kPrev = m;
-    for (auto const& st : g_chain) {
-        if (st.k <= m) {
-            float yk = y + dy * (float)st.k;
-            if (st.k > 0 && (yk < st.lo || yk > st.hi)) return false;
-            continue;
+    float ym = p->getPositionY() + (hold ? 1.f : -1.f) * g * w.speed * (float)ticks;
+    float step = w.speed * (float)kGapStep;
+    // where the wave's middle could be, per open span, from there on
+    static std::array<std::pair<float, float>, 32> reach, next;
+    bool any = false;
+    auto const& start = g_cols[cm];
+    for (int i = 0; i < (int)start.size() && i < 32; ++i) {
+        bool in = ym >= start[i].from + half && ym <= start[i].to - half;
+        reach[i] = in ? std::make_pair(ym, ym) : std::make_pair(1.f, -1.f);
+        any = any || in;
+    }
+    if (!any) return false;
+    for (int c = cm + 1; c <= g_lastCol; ++c) {
+        any = false;
+        auto const& col = g_cols[c];
+        for (int j = 0; j < (int)col.size() && j < 32; ++j) {
+            float lo = 1e9f, hi = -1e9f;
+            for (int i = 0; i < 32; ++i) {
+                if (!(col[j].joined & (1u << i)) || i >= (int)g_cols[c - 1].size()) continue;
+                if (reach[i].first > reach[i].second) continue;
+                lo = std::min(lo, reach[i].first - step);
+                hi = std::max(hi, reach[i].second + step);
+            }
+            lo = std::max(lo, col[j].from + half);
+            hi = std::min(hi, col[j].to - half);
+            next[j] = { lo, hi };
+            any = any || lo <= hi;
         }
-        lo -= w.speed * (float)(st.k - kPrev);
-        hi += w.speed * (float)(st.k - kPrev);
-        kPrev = st.k;
-        lo = std::max(lo, st.lo);
-        hi = std::min(hi, st.hi);
-        if (lo > hi) return false;
+        if (!any) return false;
+        reach = next;
     }
     return true;
 }
 
-// Gap lock's timing fix, in a tight spot. If going the way you (or the zig-zag) want for 3 more
-// ticks would leave no way through what's ahead (or would hit a wall within 5 ticks), and the
-// other way still has one, the wave goes the other way: a press or let-go a little earlier or
-// later, or, when that's the only way through, one you didn't make. It hands back once the way you
-// want has room again (a zig-zag's worth), or as soon as you do the same.
+// Gap lock's timing fix, in a tight spot. It only ever nudges the timing of a press or let-go you
+// (or the zig-zag) make: when going your way for 3 more ticks would leave no way at all through
+// what's ahead (or would hit a wall within 5 ticks) and the other way still has one, it does your
+// next press or let-go up to 8 ticks (1/30 s) early, or holds back the one you just made by up to 8
+// ticks. Once per press or let-go, and never longer, so it can't fly for you: if you don't do it
+// yourself within those 8 ticks, the wave goes back to exactly what you're pressing.
 static bool gapSafe(PlayerObject* p, WaveControl& w, bool want, float tooth) {
-    int tWant = ticksToHit(p, w, want, 12, 0.5f);
-    int tOther = ticksToHit(p, w, !want, 12, 0.5f);
-    bool okWant = gapViable(p, w, want, 3), okOther = gapViable(p, w, !want, 3);
-    int back = 3 + std::max(4, (int)std::lround(tooth));
+    constexpr int kMaxNudge = 8;
+    if (want != w.lastWant) {
+        w.lastWant = want;
+        w.nudged = false; // a new press or let-go of yours: it may be nudged once
+    }
     if (w.save >= 0) {
         bool dir = w.save == 1;
         if (dir == want) {
-            w.save = -1; // you caught up
+            w.save = -1; // you did it too: the nudge was just a little early
             return want;
         }
-        ++w.saveRun;
+        if (++w.saveRun >= kMaxNudge) {
+            w.save = -1; // that's as far as a nudge goes
+            return want;
+        }
+        int tWant = ticksToHit(p, w, want, 12, 0.5f);
+        int back = 3 + std::max(4, (int)std::lround(tooth));
         bool room = tWant > 5 && gapViable(p, w, want, back);
-        if ((w.saveRun < 3 || !room) && (okOther || tOther >= tWant)) return dir;
+        if (w.saveRun < 3 || !room) return dir;
         w.save = -1;
+        return want;
     }
+    if (w.nudged) return want;
+    int tWant = ticksToHit(p, w, want, 12, 0.5f);
+    int tOther = ticksToHit(p, w, !want, 12, 0.5f);
+    bool okWant = gapViable(p, w, want, 3), okOther = gapViable(p, w, !want, 3);
     if ((!okWant && okOther) || (tWant <= 5 && tOther > tWant)) {
         w.save = want ? 0 : 1;
         w.saveRun = 0;
+        w.nudged = true;
         return !want;
     }
     return want;
