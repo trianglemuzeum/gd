@@ -1884,6 +1884,9 @@ struct WaveControl {
     float midOff = 0.f;          // how far off the line it was halfway through the last one (in ticks)
     float lockTooth = 0.f;       // Even: the zig-zag size in use, steady until your speed clearly changes
     int lateTurn = 0;            // ticks a turn has been put off because it would hit a wall
+    bool pass = false;           // Gap lock on your own clicks (slower than the spam setting)
+    int save = -1;               // Gap lock flying the other way to miss a wall: 1 holding, 0 not
+    int saveRun = 0;             // how long it has been doing that
 };
 
 // Swing control: same idea for swing, on its up-and-down speed.
@@ -1932,6 +1935,10 @@ struct Assists {
     WaveControl wc;
     std::array<int, 3> wavePress{ -1000, -1000, -1000 }; // ticks of your last three presses
     bool waveFast = false;        // you're spamming fast enough for Wave control
+    bool waveSeen = false;        // the wave's speed below was measured last tick too
+    float waveLastX = 0.f, waveLastY = 0.f;
+    float waveSpeed = 0.f, waveDx = 0.f; // how far the wave moves up/down and along per tick
+    float waveVel = 0.f;          // up/down per tick, smoothed: where you're heading
     SwingControl sc;
     LateClick late[2];
     int guardPress[2] = { -1000, -1000 }; // last ball or spider press, for the double-click guard
@@ -2261,20 +2268,21 @@ static void openAt(std::vector<std::pair<float, float>> const& blocks, float win
 // the whole zig-zag (not just its middle) through all of them; `v` is the angle to fly, as up/down
 // movement per tick. Returns false when nothing ahead is a tight opening (walls on both sides,
 // under 5 blocks).
-static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float prefV, float amp, float& v) {
+constexpr float kGapTight = 150.f; // openings narrower than 5 blocks (walls on both sides) are tight
+constexpr int kGapAhead = 48, kGapStep = 3;
+
+// Everything that could be in the wave's way over the whole look-ahead, into g_nearby. False if none.
+static bool gatherNearby(PlayerObject* p, WaveControl const& w, float yRef) {
+    auto& nearby = g_nearby;
+    nearby.clear();
     if (g_walls.empty() || w.dx <= 0.f || w.speed <= 0.f) return false;
-    constexpr float kTight = 150.f;
-    constexpr int kAhead = 48, kStep = 3;
     auto const& box = p->getObjectRect();
     float half = std::max(2.f, box.size.height * 0.5f);
     float halfW = std::max(2.f, box.size.width * 0.5f);
     float x = p->getPositionX(), y = p->getPositionY();
     float dir = p->m_isGoingLeft ? -1.f : 1.f;
-    float reachAll = w.speed * (float)kAhead + kTight;
-    // everything that could be in the way over the whole look-ahead, gathered once
-    auto& nearby = g_nearby;
-    nearby.clear();
-    float x0 = std::min(x, x + dir * w.dx * (float)kAhead) - halfW, x1 = std::max(x, x + dir * w.dx * (float)kAhead) + halfW;
+    float reachAll = w.speed * (float)kGapAhead + kGapTight;
+    float x0 = std::min(x, x + dir * w.dx * (float)kGapAhead) - halfW, x1 = std::max(x, x + dir * w.dx * (float)kGapAhead) + halfW;
     for (int b = (int)std::floor(x0 / kStrip) - 1; b <= (int)std::floor(x1 / kStrip) + 1; ++b) {
         auto it = g_walls.find(b);
         if (it == g_walls.end()) continue;
@@ -2282,7 +2290,7 @@ static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float pref
             if (obj->m_isGroupDisabled) continue;
             auto const& r = obj->getObjectRect();
             if (r.getMaxX() < x0 || r.getMinX() > x1) continue;
-            if (r.getMaxY() < yc - reachAll || r.getMinY() > yc + reachAll) continue;
+            if (r.getMaxY() < yRef - reachAll || r.getMinY() > yRef + reachAll) continue;
             nearby.push_back(obj);
         }
     }
@@ -2298,6 +2306,19 @@ static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float pref
         if (std::abs(y - sy) < half) continue; // too close to the line to tell
         g_slopeVotes = std::clamp(g_slopeVotes + ((y > sy) == obj->slopeFloorTop() ? 1 : -1), -40, 40);
     }
+    return true;
+}
+
+static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float prefV, float amp, float& v) {
+    constexpr float kTight = kGapTight;
+    constexpr int kAhead = kGapAhead, kStep = kGapStep;
+    if (!gatherNearby(p, w, yc)) return false;
+    auto& nearby = g_nearby;
+    auto const& box = p->getObjectRect();
+    float half = std::max(2.f, box.size.height * 0.5f);
+    float halfW = std::max(2.f, box.size.width * 0.5f);
+    float x = p->getPositionX(), y = p->getPositionY();
+    float dir = p->m_isGoingLeft ? -1.f : 1.f;
     static std::vector<std::pair<float, float>> blocks;
     static std::vector<OpenSpan> spans;
     // the open space the wave is in right now
@@ -2380,6 +2401,159 @@ static bool straightHits(PlayerObject* p, WaveControl const& w, bool hold, int n
     return false;
 }
 
+// Ticks until flying straight on (holding or not) hits a wall, or n + 1 if it doesn't within n.
+static int ticksToHit(PlayerObject* p, WaveControl const& w, bool hold, int n, float pad) {
+    if (g_nearby.empty()) return n + 1;
+    auto const& box = p->getObjectRect();
+    float half = std::max(2.f, box.size.height * 0.5f) + pad;
+    float halfW = std::max(2.f, box.size.width * 0.5f) + pad;
+    float x = p->getPositionX(), y = p->getPositionY();
+    float dir = p->m_isGoingLeft ? -1.f : 1.f;
+    float g = p->m_isUpsideDown ? -1.f : 1.f;
+    float dy = (hold ? 1.f : -1.f) * g * w.speed;
+    static std::vector<std::pair<float, float>> blocks;
+    for (int t = 1; t <= n; ++t) {
+        float yt = y + dy * (float)t;
+        blockedAt(g_nearby, x + dir * w.dx * (float)t, halfW, yt - half, yt + half, blocks);
+        for (auto const& [lo, hi] : blocks) {
+            if (lo < yt + half && hi > yt - half) return t;
+        }
+    }
+    return n + 1;
+}
+
+// Gap lock's map of the way ahead: follows the open space the wave is in, step by step (never
+// through a wall), keeping track of every height the wave could reach by then (it moves at most
+// `speed` up or down a tick). Where the space splits it takes the branch closest to where you're
+// heading (`prefV`, up/down per tick). Each step says where the wave's middle can be k ticks from
+// now. True if any opening on the way is tight (walls on both sides, under 5 blocks).
+struct GapStep {
+    int k;
+    float lo, hi;
+};
+static std::vector<GapStep> g_chain;
+
+static bool traceGaps(PlayerObject* p, WaveControl const& w, float prefV) {
+    g_chain.clear();
+    auto const& box = p->getObjectRect();
+    float half = std::max(2.f, box.size.height * 0.5f);
+    float halfW = std::max(2.f, box.size.width * 0.5f);
+    float x = p->getPositionX(), y = p->getPositionY();
+    if (!gatherNearby(p, w, y)) return false;
+    float dir = p->m_isGoingLeft ? -1.f : 1.f;
+    static std::vector<std::pair<float, float>> blocks;
+    static std::vector<OpenSpan> spans;
+    blockedAt(g_nearby, x, halfW, y - kGapTight, y + kGapTight, blocks);
+    openAt(blocks, y - kGapTight, y + kGapTight, spans);
+    float prevFrom = y - half, prevTo = y + half;
+    for (auto const& sp : spans) {
+        if (sp.from <= y && sp.to >= y) {
+            prevFrom = sp.from;
+            prevTo = sp.to;
+            break;
+        }
+    }
+    g_chain.push_back({ 0, prevFrom + half + 0.5f, prevTo - half - 0.5f });
+    float rLo = y, rHi = y; // heights the wave could be at by now
+    bool tight = false;
+    for (int k = kGapStep; k <= kGapAhead; k += kGapStep) {
+        float cx = x + dir * w.dx * (float)k;
+        rLo -= w.speed * (float)kGapStep;
+        rHi += w.speed * (float)kGapStep;
+        float winLo = std::min(rLo, prevFrom) - kGapTight, winHi = std::max(rHi, prevTo) + kGapTight;
+        blockedAt(g_nearby, cx, halfW, winLo, winHi, blocks);
+        openAt(blocks, winLo, winHi, spans);
+        float want = y + prefV * (float)k;
+        OpenSpan const* best = nullptr;
+        float bestLo = 0.f, bestHi = 0.f, bestDist = 1e9f;
+        for (auto const& sp : spans) {
+            if (sp.to - sp.from <= 2.f * half) continue;
+            if (std::min(sp.to, prevTo) - std::max(sp.from, prevFrom) < 2.f * half) continue; // joined up
+            float lo = std::max(sp.from + half + 0.5f, rLo), hi = std::min(sp.to - half - 0.5f, rHi);
+            if (hi < lo) continue; // can't get there in time
+            float d = want < lo ? lo - want : want > hi ? want - hi : 0.f;
+            if (d < bestDist) {
+                bestDist = d;
+                best = &sp;
+                bestLo = lo;
+                bestHi = hi;
+            }
+        }
+        if (!best) break; // a dead end from here
+        if (best->walled && best->to - best->from <= kGapTight) tight = true;
+        rLo = bestLo;
+        rHi = bestHi;
+        prevFrom = best->from;
+        prevTo = best->to;
+        g_chain.push_back({ k, best->from + half + 0.5f, best->to - half - 0.5f });
+    }
+    return tight;
+}
+
+// Can the wave still make it through the way ahead if it goes straight on (holding or not) for
+// m more ticks? (After that it may go any way it likes.) Uses g_chain from traceGaps this tick.
+static bool gapViable(PlayerObject* p, WaveControl const& w, bool hold, int m) {
+    if (ticksToHit(p, w, hold, m, 0.f) <= m) return false;
+    float g = p->m_isUpsideDown ? -1.f : 1.f;
+    float dy = (hold ? 1.f : -1.f) * g * w.speed;
+    float y = p->getPositionY();
+    float lo = y + dy * (float)m, hi = lo;
+    int kPrev = m;
+    for (auto const& st : g_chain) {
+        if (st.k <= m) {
+            float yk = y + dy * (float)st.k;
+            if (st.k > 0 && (yk < st.lo || yk > st.hi)) return false;
+            continue;
+        }
+        lo -= w.speed * (float)(st.k - kPrev);
+        hi += w.speed * (float)(st.k - kPrev);
+        kPrev = st.k;
+        lo = std::max(lo, st.lo);
+        hi = std::min(hi, st.hi);
+        if (lo > hi) return false;
+    }
+    return true;
+}
+
+// Gap lock's timing fix, in a tight spot. If going the way you (or the zig-zag) want for 3 more
+// ticks would leave no way through what's ahead (or would hit a wall within 5 ticks), and the
+// other way still has one, the wave goes the other way: a press or let-go a little earlier or
+// later, or, when that's the only way through, one you didn't make. It hands back once the way you
+// want has room again (a zig-zag's worth), or as soon as you do the same.
+static bool gapSafe(PlayerObject* p, WaveControl& w, bool want, float tooth) {
+    int tWant = ticksToHit(p, w, want, 12, 0.5f);
+    int tOther = ticksToHit(p, w, !want, 12, 0.5f);
+    bool okWant = gapViable(p, w, want, 3), okOther = gapViable(p, w, !want, 3);
+    int back = 3 + std::max(4, (int)std::lround(tooth));
+    if (w.save >= 0) {
+        bool dir = w.save == 1;
+        if (dir == want) {
+            w.save = -1; // you caught up
+            return want;
+        }
+        ++w.saveRun;
+        bool room = tWant > 5 && gapViable(p, w, want, back);
+        if ((w.saveRun < 3 || !room) && (okOther || tOther >= tWant)) return dir;
+        w.save = -1;
+    }
+    if ((!okWant && okOther) || (tWant <= 5 && tOther > tWant)) {
+        w.save = want ? 0 : 1;
+        w.saveRun = 0;
+        return !want;
+    }
+    return want;
+}
+
+// What the wave gets this tick, through Gap lock's timing fix when it's in a tight spot.
+static void emitWave(PlayLayer* pl, WaveControl& w, bool want, bool tight, float tooth) {
+    auto p = pl->m_player1;
+    bool out = want;
+    if (tight && w.speed > 0.f && w.dx > 0.f) out = gapSafe(p, w, want, tooth);
+    else w.save = -1;
+    setButton(p, out);
+    if (dualOn(pl)) setButton(pl->m_player2, out);
+}
+
 static void waveControlStep(PlayLayer* pl) {
     auto p = pl->m_player1;
     bool usable = S.waveStyle == 2 && userPlaying() && !A.straightHeld && !twoPlayer(pl) && p->m_isDart &&
@@ -2387,16 +2561,53 @@ static void waveControlStep(PlayLayer* pl) {
     auto& w = A.wc;
     if (!usable) {
         A.waveFast = false; // a new wave part (or attempt) waits for fast clicks again
-        stopWaveControl(pl);
-        return;
-    }
-    if (S.waveCps > 0 && !A.waveFast) {
-        // clicking slower than the setting: the wave gets your clicks as they are
+        A.waveSeen = false;
         stopWaveControl(pl);
         return;
     }
     float x = p->getPositionX(), y = p->getPositionY();
     bool user = A.userHeld[0];
+    // how fast the wave moves, measured the whole time it's a wave (also while you click as you like)
+    if (A.waveSeen) {
+        float dy = std::abs(y - A.waveLastY), dxs = std::abs(x - A.waveLastX);
+        if (dy > 0.01f && dy < 20.f) A.waveSpeed = A.waveSpeed > 0.f ? A.waveSpeed * 0.8f + dy * 0.2f : dy;
+        if (dxs > 0.01f && dxs < 20.f) A.waveDx = A.waveDx > 0.f ? A.waveDx * 0.8f + dxs * 0.2f : dxs;
+        if (dy < 20.f) A.waveVel = A.waveVel * 0.8f + (y - A.waveLastY) * 0.2f; // which way you're heading
+    }
+    A.waveSeen = true;
+    A.waveLastX = x;
+    A.waveLastY = y;
+    // Gap lock: is there a tight opening here or ahead? (this also gathers the walls for the checks)
+    bool tightSpot = false;
+    if (S.tunnelGuide && A.waveSpeed > 0.f && A.waveDx > 0.f) {
+        WaveControl look;
+        look.speed = A.waveSpeed;
+        look.dx = A.waveDx;
+        tightSpot = traceGaps(p, look, A.waveVel);
+    }
+    float safeTooth = w.lockTooth > 0.f ? w.lockTooth : std::clamp((w.avgPress + w.avgGap) * 0.5f, 4.f, 12.f);
+    if (S.waveCps > 0 && !A.waveFast) {
+        // Clicking slower than the setting: the wave gets your clicks as they are, except in a tight
+        // gap, where Gap lock fixes their timing so you don't clip the walls.
+        if (!tightSpot) {
+            stopWaveControl(pl);
+            return;
+        }
+        if (!w.active || !w.pass) {
+            float avgPress = w.avgPress, avgGap = w.avgGap, lockTooth = w.lockTooth;
+            w = WaveControl{};
+            w.avgPress = avgPress;
+            w.avgGap = avgGap;
+            w.lockTooth = lockTooth;
+            w.active = true;
+            w.pass = true;
+        }
+        w.speed = A.waveSpeed;
+        w.dx = A.waveDx;
+        emitWave(pl, w, user, true, safeTooth);
+        return;
+    }
+    if (w.active && w.pass) w.active = false; // you're spamming now: Wave control starts fresh
     if (!w.active) {
         float avgPress = w.avgPress, avgGap = w.avgGap;
         // start the zig-zags at the speed you're spamming right now
@@ -2418,11 +2629,8 @@ static void waveControlStep(PlayLayer* pl) {
         w.aimY = y;
         w.intent = 2; // nothing yet: decided below
     }
-    float dy = std::abs(y - w.lastY), dxs = std::abs(x - w.lastX);
-    if (dy > 0.01f && dy < 20.f) w.speed = w.speed > 0.f ? w.speed * 0.8f + dy * 0.2f : dy;
-    if (dxs > 0.01f && dxs < 20.f) w.dx = w.dx > 0.f ? w.dx * 0.8f + dxs * 0.2f : dxs;
-    w.lastX = x;
-    w.lastY = y;
+    w.speed = A.waveSpeed;
+    w.dx = A.waveDx;
     // a press (or let-go) much longer than your usual one is on purpose
     float cycle = w.avgPress + w.avgGap;
     int holdLimit = std::clamp((int)std::lround(std::max(1.5f * w.avgPress, 0.75f * cycle)) + 2, 6, 40);
@@ -2486,8 +2694,7 @@ static void waveControlStep(PlayLayer* pl) {
                 w.out = user;
                 w.aimY = y;
                 w.dwell = 0;
-                setButton(p, w.out);
-                if (dualOn(pl)) setButton(pl->m_player2, w.out);
+                emitWave(pl, w, w.out, tightSpot, safeTooth);
                 return;
             }
             // you clicked again: you're spamming, start the zig-zags from here, your way first
@@ -2599,8 +2806,7 @@ static void waveControlStep(PlayLayer* pl) {
             }
             if (w.toothLeft == w.toothLen - w.toothLen / 2) w.midOff = ((aim + w.wander) - y) * g / w.speed;
             --w.toothLeft;
-            setButton(p, w.out);
-            if (dualOn(pl)) setButton(pl->m_player2, w.out);
+            emitWave(pl, w, w.out, tightSpot, tooth);
             return;
         }
     }
@@ -2617,8 +2823,7 @@ static void waveControlStep(PlayLayer* pl) {
         w.out = want;
         w.dwell = 0;
     }
-    setButton(p, w.out);
-    if (dualOn(pl)) setButton(pl->m_player2, w.out);
+    emitWave(pl, w, w.out, tightSpot, safeTooth);
 }
 
 // ------------------------------------------------------------------ swing control
@@ -3136,6 +3341,7 @@ static void setupAssists(PlayLayer* pl) {
     A.wc = WaveControl{};
     A.wavePress.fill(-1000);
     A.waveFast = false;
+    A.waveSeen = false;
     A.sc = SwingControl{};
     A.late[0] = A.late[1] = LateClick{};
     A.guardPress[0] = A.guardPress[1] = -1000;
@@ -3214,6 +3420,7 @@ static void freshStart(PlayLayer* pl, char const* why) {
     A.wc.follow = false;
     A.wavePress.fill(-1000);
     A.waveFast = false;
+    A.waveSeen = false;
     A.sc.active = false;
     A.sc.haveV = false;
     A.shipAssist = false;
