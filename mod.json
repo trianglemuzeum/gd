@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.13.1",
+	"version": "v2.14.0",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave control, 4x feel for ship, UFO and swing, swing control, late and early click forgiveness, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
@@ -70,7 +70,7 @@
 		"tunnel-guide": {
 			"type": "bool",
 			"name": "Tunnel guide",
-			"description": "For Wave control: in a tight tunnel or gap your zig-zags stay at your own spam speed and only their angle changes. It looks ahead, locks on to the opening you're spamming toward (even if it's higher or lower than you), and steers the whole zig-zag through it, round bends and slopes. It never adds clicks of its own, and holds and let-gos stay exactly as you do them.",
+			"description": "For Wave control, in tight tunnels and gaps (walls on both sides, under 5 blocks).\n<cy>Spamming</c>: your zig-zags stay at your own spam speed and only their angle changes. It looks ahead, locks on to the opening you're heading for (even if it's higher or lower than you) and steers the whole zig-zag through it, round bends and slopes.\n<cy>Holds, let-gos and slower clicks</c>: it fixes their timing. A press or let-go that would clip a wall (or leave no way through what's ahead) happens a little earlier or later instead. Only when that's the only way through does it add a click you didn't make.",
 			"default": true
 		},
 		"wave-snap-fps": {
