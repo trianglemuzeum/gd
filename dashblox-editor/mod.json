@@ -5,7 +5,7 @@
 	},
 	"id": "you.dashblox-editor",
 	"name": "Dashblox Editor",
-	"version": "v1.0.0",
+	"version": "v1.1.0",
 	"developer": "You",
 	"description": "Makes GD's level editor look and work like the Dashblox editor: its toolbar, object panel, Properties, Explorer and keys.",
 	"settings": {
@@ -35,6 +35,13 @@
 				"slider": true,
 				"slider-step": 1
 			}
+		},
+		"wasd": {
+			"type": "string",
+			"name": "WASD moves the view",
+			"description": "Hold W, A, S or D to move around the level (Shift for faster).\n<cy>When nothing's selected</c>: with objects selected, WASD moves them like in Dashblox.\n<cy>Always</c>: WASD always moves the view; move objects with the arrow keys.\n<cy>Never (moves objects)</c>: WASD only moves objects, like Dashblox.",
+			"default": "When nothing's selected",
+			"one-of": ["When nothing's selected", "Always", "Never (moves objects)"]
 		},
 		"ui-size": {
 			"type": "int",
