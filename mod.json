@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.15.0",
+	"version": "v2.15.1",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave control, 4x feel for ship, UFO and swing, swing control, late and early click forgiveness, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
@@ -70,7 +70,7 @@
 		"tunnel-guide": {
 			"type": "bool",
 			"name": "Tunnel guide",
-			"description": "For Wave control, in tight tunnels and gaps (walls on both sides, under 5 blocks).\n<cy>Spamming</c>: your zig-zags stay at your own spam speed and only their angle changes. It looks ahead, picks the biggest opening that's sure to fit (higher or lower than you, round bends and slopes; saws count as walls) and steers the whole zig-zag through it. When two are about as big, it takes the one you're heading for.\n<cy>Holds, let-gos and slower clicks</c>: it fixes their timing. A press or let-go that would clip a wall (or leave no way through what's ahead) happens a little earlier or later instead. Only when that's the only way through does it add a click you didn't make.",
+			"description": "For Wave control, in tight tunnels and gaps (walls on both sides, under 5 blocks).\n<cy>Spamming</c>: your zig-zags stay at your own spam speed and only their angle changes. It looks ahead and steers the whole zig-zag through the opening you're heading for (higher or lower than you, round bends and slopes; saws count as walls), skipping openings your zig-zags won't fit through.\n<cy>Holds, let-gos and slower clicks</c>: it only nudges their timing. If a press or let-go of yours would clip a wall, it happens up to 8 ticks (1/30 s) earlier or later. Once per click and never longer, so it never plays for you.",
 			"default": true
 		},
 		"wave-snap-fps": {
