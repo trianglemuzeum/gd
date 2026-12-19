@@ -37,6 +37,11 @@ class $modify(DbxEditorUI, EditorUI) {
         EditorUI::keyDown(key, timestamp);
     }
 
+    void keyUp(enumKeyCodes key, double timestamp) {
+        if (auto s = shell()) s->keyReleased(key);
+        EditorUI::keyUp(key, timestamp);
+    }
+
     void keyBackClicked() {
         if (auto s = shell()) {
             if (s->back()) return;
