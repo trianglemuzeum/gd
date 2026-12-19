@@ -19,6 +19,11 @@
 #include <Geode/binding/UndoObject.hpp>
 #include <Geode/ui/TextInput.hpp>
 
+#if defined(GEODE_IS_WINDOWS)
+// to double-check a key is still down (a key let go while GD wasn't focused never sends key-up)
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -203,6 +208,7 @@ public:
     int m_paintColor = 0;          // colour channel new objects get (0 = their own)
     bool m_showExplorer = false, m_showProps = true;
     bool m_pan = false;
+    bool m_camKey[4] = {}; // W, A, S, D held for moving the view
 
     IconBtn iconButton(char const* name, char const* fallback, std::function<void()> cb, float size = BTN) {
         auto const& t = theme();
@@ -1480,6 +1486,50 @@ public:
     }
 
     // ================================================================== keys (Dashblox's editor keys)
+    // ---- WASD moves the view (setting "wasd"): 0 = when nothing is selected (else the objects, like
+    // Dashblox), 1 = always, 2 = never (objects only, like Dashblox)
+    static int camKeyIndex(enumKeyCodes key) {
+        switch (key) {
+            case KEY_W: return 0;
+            case KEY_A: return 1;
+            case KEY_S: return 2;
+            case KEY_D: return 3;
+            default: return -1;
+        }
+    }
+    bool wasdMovesView() {
+        auto mode = Mod::get()->getSettingValue<std::string>("wasd");
+        if (mode == "Never (moves objects)") return false;
+        if (mode == "Always") return true;
+        return selection()->count() == 0;
+    }
+    void keyReleased(enumKeyCodes key) {
+        int i = camKeyIndex(key);
+        if (i >= 0) m_camKey[i] = false;
+    }
+    void moveView(float dt) {
+        bool any = m_camKey[0] || m_camKey[1] || m_camKey[2] || m_camKey[3];
+        if (!any) return;
+        if (playtesting() || textFocused()) {
+            for (auto& k : m_camKey) k = false;
+            return;
+        }
+#if defined(GEODE_IS_WINDOWS)
+        static int const vk[4] = { 'W', 'A', 'S', 'D' };
+        for (int i = 0; i < 4; i++)
+            if (m_camKey[i] && !(GetAsyncKeyState(vk[i]) & 0x8000)) m_camKey[i] = false;
+#endif
+        float dx = (m_camKey[3] ? 1.f : 0.f) - (m_camKey[1] ? 1.f : 0.f);
+        float dy = (m_camKey[0] ? 1.f : 0.f) - (m_camKey[2] ? 1.f : 0.f);
+        if (dx == 0.f && dy == 0.f) return;
+        float len = std::sqrt(dx * dx + dy * dy);
+        // about a screen width a second, Shift for faster
+        float speed = CCDirector::get()->getWinSize().width * 1.1f;
+        if (CCKeyboardDispatcher::get()->getShiftKeyPressed()) speed *= 2.2f;
+        float d = std::min(dt, 0.05f) * speed / len;
+        m_ui->moveGamelayer({ -dx * d, -dy * d }); // the level moves the other way to the view
+    }
+
     bool handleKey(enumKeyCodes key) {
         auto kb = CCKeyboardDispatcher::get();
         bool ctrl = kb->getControlKeyPressed() || kb->getCommandKeyPressed();
@@ -1501,6 +1551,11 @@ public:
         bool left = key == KEY_Left || key == KEY_ArrowLeft, right = key == KEY_Right || key == KEY_ArrowRight;
         bool up = key == KEY_Up || key == KEY_ArrowUp, down = key == KEY_Down || key == KEY_ArrowDown;
         if (m_dropdown && key == KEY_Escape) { closeDropdown(); return true; }
+        // WASD (and Shift+WASD, faster) moves the view, held down
+        if (!ctrl && !alt && camKeyIndex(key) >= 0 && wasdMovesView()) {
+            m_camKey[camKeyIndex(key)] = true;
+            return true;
+        }
         if (!ctrl && !alt && !shift) {
             switch (key) {
                 case KEY_One: setTool(Tool::Select); return true;
@@ -1782,6 +1837,7 @@ public:
                 fillExplorer();
             }
         }
+        moveView(dt);
         updateStatus();
         if (m_toast) {
             m_toastLeft -= dt;
