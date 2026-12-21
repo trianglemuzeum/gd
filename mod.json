@@ -5,7 +5,7 @@
 	},
 	"id": "you.autopilot",
 	"name": "Autopilot",
-	"version": "v2.15.1",
+	"version": "v2.16.0",
 	"developer": "You",
 	"description": "Autopilot plus assists: straight fly, wave control, 4x feel for ship, UFO and swing, swing control, late and early click forgiveness, smaller hitboxes, slow motion, frame stepping, hitbox display and click sounds.",
 	"settings": {
@@ -32,7 +32,7 @@
 		"wave-assist": {
 			"type": "string",
 			"name": "Wave assist",
-			"description": "<cy>Wave control</c>: when you spam fast enough (see below), your clicks steer and the wave follows with tiny, even zig-zags. Spam to go flat or at an angle (nearly flat snaps to flat), hold or let go for a clean diagonal straight away.\n<cy>60fps snap</c>: your clicks land on the edges of a 60fps frame, like playing at 60fps, while the game stays smooth.\n<cy>Off</c>: wave gets your clicks as they are.",
+			"description": "<cy>Wave control</c>: never clicks for you. Every press and let-go the wave gets is yours, the same number, never earlier than you clicked and at most a few ticks later. When you spam fast enough (see below), each one is lined up with your rhythm so the zig-zags come out even and on a straight line.\n<cy>60fps snap</c>: your clicks land on the edges of a 60fps frame, like playing at 60fps, while the game stays smooth.\n<cy>Off</c>: wave gets your clicks as they are.",
 			"default": "Wave control",
 			"one-of": [
 				"Wave control",
@@ -43,7 +43,7 @@
 		"wave-control-cps": {
 			"type": "int",
 			"name": "Wave control starts at (clicks a second)",
-			"description": "Wave control only takes over when you spam at least this fast. Slower clicks reach the wave exactly as you click them, so 3 clicks a second stays 3 clicks a second. Once it's on, it stays on while you hold or let go, and until you click slower than 4/5 of this (8 for 10). 0: always on.",
+			"description": "Wave control only lines up your clicks when you spam at least this fast. Slower clicks reach the wave exactly as you click them (except in tight gaps, see Tunnel guide). Once it's on, it stays on until you click slower than 4/5 of this (8 for 10). 0: always on.",
 			"default": 10,
 			"min": 0,
 			"max": 30
@@ -51,26 +51,17 @@
 		"wave-look": {
 			"type": "string",
 			"name": "Wave control look",
-			"description": "<cy>Even</c>: zig-zags at the speed you spam, all the same size, in a straight line at the angle you steer, like a really consistent player. <cy>Human</c>: the same with a little natural unevenness. <cy>Tiny</c>: the smallest zig-zags the game allows, nearly a straight line.",
+			"description": "<cy>Even</c>: each press or let-go you make early waits (up to half a zig) until your zig or zag is the usual size, so the zig-zags come out even. A late one goes straight away. <cy>Human</c>: only goes half way to even, so it waits less and keeps more of your own feel.",
 			"default": "Even",
 			"one-of": [
 				"Even",
-				"Human",
-				"Tiny"
+				"Human"
 			]
-		},
-		"wave-zig-size": {
-			"type": "int",
-			"name": "Wave control zig-zag size (ticks)",
-			"description": "For Wave control: how many ticks each zig (and each zag) lasts. 0 matches how fast you spam (15 clicks a second is about 8). Tight or sloped tunnels use smaller ones when they have to.",
-			"default": 0,
-			"min": 0,
-			"max": 12
 		},
 		"tunnel-guide": {
 			"type": "bool",
 			"name": "Tunnel guide",
-			"description": "For Wave control, in tight tunnels and gaps (walls on both sides, under 5 blocks).\n<cy>Spamming</c>: your zig-zags stay at your own spam speed and only their angle changes. It looks ahead and steers the whole zig-zag through the opening you're heading for (higher or lower than you, round bends and slopes; saws count as walls), skipping openings your zig-zags won't fit through.\n<cy>Holds, let-gos and slower clicks</c>: it only nudges their timing. If a press or let-go of yours would clip a wall, it happens up to 8 ticks (1/30 s) earlier or later. Once per click and never longer, so it never plays for you.",
+			"description": "For Wave control, in tight tunnels and gaps (walls on both sides, under 5 blocks). It still never adds or moves a click earlier, it only picks which tick each of yours lands on.\n<cy>Spamming</c>: it looks ahead for the opening you're heading for (higher or lower than you, round bends and slopes; saws count as walls) and lines your zig-zags up on a way through it.\n<cy>Any click</c>: if your press or let-go would clip a wall, or leave no way through, it waits up to 8 ticks (1/30 s). It never waits if going on would hit something.",
 			"default": true
 		},
 		"wave-snap-fps": {
