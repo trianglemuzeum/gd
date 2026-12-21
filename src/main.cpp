@@ -77,9 +77,8 @@ struct Settings {
     bool hitboxesOnDeath = false;
     int waveStyle = 2; // 0 off, 1 60fps snap, 2 wave control
     int snapFps = 60;
-    int waveZig = 0;       // zig-zag size in ticks, 0: match how fast you spam
     int waveCps = 10;      // Wave control only takes over when you spam at least this fast (0: always)
-    int waveLook = 0;      // Wave control look: 0 even, 1 human (uneven, slight drift), 2 tiny
+    int waveLook = 0;      // Wave control look: 0 even, 1 human (only half way to even)
     bool tunnelGuide = true;
     int shipFeel = 4; // 0 off, else feels like 2x, 3x or 4x speed
     int ufoFeel = 4;
@@ -121,10 +120,9 @@ static void loadSettings() {
     auto waveStyle = mod->getSettingValue<std::string>("wave-assist");
     S.waveStyle = waveStyle == "Off" ? 0 : waveStyle == "60fps snap" ? 1 : 2;
     S.snapFps = std::clamp((int)mod->getSettingValue<int64_t>("wave-snap-fps"), 30, 120);
-    S.waveZig = std::clamp((int)mod->getSettingValue<int64_t>("wave-zig-size"), 0, 12);
     S.waveCps = std::clamp((int)mod->getSettingValue<int64_t>("wave-control-cps"), 0, 30);
     auto waveLook = mod->getSettingValue<std::string>("wave-look");
-    S.waveLook = waveLook == "Human" ? 1 : waveLook == "Tiny" ? 2 : 0;
+    S.waveLook = waveLook == "Human" ? 1 : 0;
     S.tunnelGuide = mod->getSettingValue<bool>("tunnel-guide");
     auto feelOf = [&](char const* key) {
         auto v = mod->getSettingValue<std::string>(key);
@@ -1854,41 +1852,28 @@ struct FlyState {
     float peak = 0.f;   // UFO: highest point since that tap
 };
 
-// Wave control: your clicks set the path, the wave follows it with tiny even zig-zags.
+// Wave control: your own clicks, lined up. The wave only ever gets your presses and let-gos: the
+// same number, in the same order, never earlier than you made them and at most a few ticks later.
 struct WaveControl {
     bool active = false;
-    int intent = 0;              // 0 clicking, 1 holding on purpose, -1 letting go on purpose
-    float aimY = 0.f;            // the line the wave follows
+    bool out = false;            // what the wave is getting
+    bool lastUser = false;       // your button last tick
+    bool wasFast = false;        // you were spamming fast enough last tick
+    int pendStart = 0;           // tick of your press or let-go that's still held back (when out != your button)
+    int outStart = 0;            // tick the wave's current zig or zag started
+    float plan = 0.f;            // how long that zig or zag should last, for even zig-zags
+    int midAt = -1;              // the tick halfway through it, where how far off the line it is gets measured
+    float midOff = 0.f;          // how far off the line it was there (ticks, + below it)
+    float aimY = 0.f;            // the line the zig-zags are lined up on
+    float steer = 0.f;           // its angle, from how much of each click you hold: -1 down .. 1 up
     float duty = 0.5f;           // how much of each click you hold, averaged over recent clicks
+    float cycle = 20.f;          // ticks per click (press + let-go), averaged
+    float avgPress = 10.f, avgGap = 10.f; // your usual press and let-go, kept between wave parts
     int pressLen = 0;            // length of the press of the click in progress
-    float lastX = 0.f, lastY = 0.f;
+    int clicks = 0;              // clicks since the rhythm last started
+    int runStart = 0;            // tick your current press or let-go started
     float speed = 0.f;           // how far the wave moves up or down per tick
     float dx = 0.f;              // how far it moves along per tick
-    float avgPress = 10.f, avgGap = 10.f; // your usual press and let-go, kept between wave parts
-    int clicks = 0;              // clicks since the line was last restarted
-    int runStart = 0;            // tick your current press or let-go started
-    bool lastUser = false;
-    bool out = false;            // what the wave is getting
-    int dwell = 0;               // ticks since the wave last changed direction
-    // human look
-    int toothLeft = 0;           // ticks left in the current zig or zag
-    float cycle = 0.f;           // length of the current zig + zag
-    float wander = 0.f;          // slow drift off the line, so it isn't laser straight
-    float carry = 0.f;           // leftover part of a tick, so even zig-zags stay even
-    float steer = 0.f;           // the angle you're steering, in steps of an eighth
-    int intentRun = 0;           // how long the last hold or let-go on purpose lasted
-    float zigLen = 0.f, zagLen = 0.f; // the planned lengths of the current zig and zag
-    bool follow = false;         // just after a hold or let-go: follow your button until you click again
-    bool followUser = false;     // what your button was when that started
-    int toothLen = 0;            // length of the current zig or zag
-    float midOff = 0.f;          // how far off the line it was halfway through the last one (in ticks)
-    float lockTooth = 0.f;       // Even: the zig-zag size in use, steady until your speed clearly changes
-    int lateTurn = 0;            // ticks a turn has been put off because it would hit a wall
-    bool pass = false;           // Gap lock on your own clicks (slower than the spam setting)
-    int save = -1;               // Gap lock nudging your press or let-go: the way it's going instead (1 holding)
-    int saveRun = 0;             // how long it has been doing that
-    bool nudged = false;         // already nudged since your button (or the zig-zag) last changed
-    bool lastWant = false;
 };
 
 // Swing control: same idea for swing, on its up-and-down speed.
@@ -2131,92 +2116,18 @@ static void indexWalls(PlayLayer* pl) {
     log::info("walls: {} blocks, slopes and hazards indexed", kept);
 }
 
-struct Walls {
-    float floor = -1e9f; // top of the nearest wall below
-    float ceil = 1e9f;   // bottom of the nearest wall above
-};
-
-// The nearest walls below and above height y, for anything overlapping x +- half.
-static Walls wallsAt(float x, float y, float half, float range) {
-    Walls w;
-    int strip = (int)std::floor(x / kStrip);
-    for (int b = strip - 1; b <= strip + 1; ++b) {
-        auto it = g_walls.find(b);
-        if (it == g_walls.end()) continue;
-        for (auto obj : it->second) {
-            if (obj->m_isGroupDisabled) continue;
-            auto r = wallRect(obj);
-            if (r.getMaxX() < x - half || r.getMinX() > x + half) continue;
-            float lo = r.getMinY(), hi = r.getMaxY();
-            if (obj->m_objectType == GameObjectType::Slope) {
-                // a slope's wall is its diagonal: below you it's a floor, above you a ceiling
-                float sx = std::clamp(x, r.getMinX(), r.getMaxX());
-                float sy = (float)obj->slopeYPos(sx);
-                if (y > sy) hi = sy;
-                else lo = sy;
-            }
-            if (hi <= y && y - hi < range) w.floor = std::max(w.floor, hi);
-            else if (lo >= y && lo - y < range) w.ceil = std::min(w.ceil, lo);
-        }
-    }
-    return w;
-}
-
 // ------------------------------------------------------------------ wave control
-// Your clicks set an angle: how much of each click you hold (press vs let-go) says how steeply
-// you want to climb or drop, and nearly even clicks mean flat. The wave flies a straight line at
-// that angle with tiny even zig-zags, updated every click. A press or let-go longer than your
-// usual click is a hold or let-go on purpose: the wave takes the diagonal right away.
+// Wave control never presses or lets go on its own. Every press and let-go the wave gets is yours,
+// held back by a few ticks at most so the zig-zags come out even: while you spam, each one waits
+// (if it came early) until its zig or zag has lasted as long as your rhythm says, lined up on a
+// straight line at the angle you click. A late one goes straight away. In a tight gap it can also
+// wait (up to 8 ticks) so it doesn't clip a wall, and it never waits if going on would hit one.
 
 static void stopWaveControl(PlayLayer* pl) {
     if (!A.wc.active) return;
     A.wc.active = false;
     setButton(pl->m_player1, A.userHeld[0]);
     if (dualOn(pl)) setButton(pl->m_player2, A.userHeld[1]);
-}
-
-// Tunnel guide: in a tight tunnel, pull the line toward the middle (looking a little ahead so it
-// goes round bends and slopes) and never let the wave get closer to a wall than one zig-zag.
-// Returns the aim; `line` (the steered line) is pulled along with it while you spam.
-// `cap` gets the biggest zig-zag (in ticks) that fits the tunnel, or stays 0 outside one.
-static float guideWave(PlayerObject* p, WaveControl& w, float aim, bool spamming, int* cap = nullptr) {
-    if (g_walls.empty() || w.dx <= 0.f) return aim;
-    constexpr float kTight = 150.f; // gaps narrower than 5 blocks count as a tunnel
-    auto const& box = p->getObjectRect();
-    float half = std::max(2.f, box.size.height * 0.5f);
-    float x = p->getPositionX(), y = p->getPositionY();
-    float dir = p->m_isGoingLeft ? -1.f : 1.f;
-    auto now = wallsAt(x, y, half, kTight);
-    auto ahead = wallsAt(x + dir * w.dx * 8.f, y, half, kTight);
-    float gapNow = now.ceil - now.floor, gapAhead = ahead.ceil - ahead.floor;
-    if (gapNow > kTight && gapAhead > kTight) return aim;
-    if (cap && w.speed > 0.f) {
-        // zig-zags must fit the free space, and stay small where the tunnel bends or slopes
-        float freeSpace = std::min(gapNow, gapAhead) - 2.f * half;
-        int fit = std::max(1, (int)std::floor(freeSpace * 0.35f / w.speed));
-        float bend = std::abs((ahead.floor + ahead.ceil) * 0.5f - (now.floor + now.ceil) * 0.5f) / 8.f;
-        if (gapNow <= kTight && gapAhead <= kTight && bend > 0.25f * w.speed) fit = std::min(fit, 2);
-        *cap = fit;
-    }
-    float margin = half + w.speed * 2.f;
-    if (spamming && gapNow <= kTight && gapAhead <= kTight) {
-        float mid = 0.4f * (now.floor + now.ceil) * 0.5f + 0.6f * (ahead.floor + ahead.ceil) * 0.5f;
-        float gap = std::min(gapNow, gapAhead);
-        float pull = std::clamp((kTight - gap) / std::max(1.f, kTight - 2.f * half - 4.f), 0.f, 1.f);
-        w.aimY += (mid - w.aimY) * pull * 0.25f;
-        aim += (mid - aim) * pull * 0.25f;
-    }
-    // stay off the walls, here and just ahead
-    float lo = std::max(now.floor, ahead.floor) + margin, hi = std::min(now.ceil, ahead.ceil) - margin;
-    if (hi < lo) {
-        lo = now.floor + margin;
-        hi = now.ceil - margin;
-    }
-    if (hi >= lo) {
-        aim = std::clamp(aim, lo, hi);
-        if (spamming) w.aimY = std::clamp(w.aimY, lo, hi);
-    }
-    return aim;
 }
 
 // Which side of a slope is solid. GD keeps it in the slope's direction, and slopeFloorTop() is read
@@ -2465,29 +2376,6 @@ static bool planGaps(PlayerObject* p, WaveControl const& w, float yc, float pref
     return true;
 }
 
-// Would flying straight on (holding or not) for n ticks hit a wall? Uses the walls planGaps just
-// gathered, so call it right after planGaps in the same tick.
-// `pad` makes the wave count as that much bigger all round.
-static bool straightHits(PlayerObject* p, WaveControl const& w, bool hold, int n, float pad) {
-    if (g_nearby.empty() || n <= 0) return false;
-    auto const& box = p->getObjectRect();
-    float half = std::max(2.f, box.size.height * 0.5f) + pad;
-    float halfW = std::max(2.f, box.size.width * 0.5f) + pad;
-    float x = p->getPositionX(), y = p->getPositionY();
-    float dir = p->m_isGoingLeft ? -1.f : 1.f;
-    float g = p->m_isUpsideDown ? -1.f : 1.f;
-    float dy = (hold ? 1.f : -1.f) * g * w.speed;
-    static std::vector<std::pair<float, float>> blocks;
-    for (int t = 1; t <= n; ++t) {
-        float yt = y + dy * (float)t;
-        blockedAt(g_nearby, x + dir * w.dx * (float)t, halfW, yt - half, yt + half, blocks);
-        for (auto const& [lo, hi] : blocks) {
-            if (lo < yt + half && hi > yt - half) return true;
-        }
-    }
-    return false;
-}
-
 // Ticks until flying straight on (holding or not) hits a wall, or n + 1 if it doesn't within n.
 static int ticksToHit(PlayerObject* p, WaveControl const& w, bool hold, int n, float pad) {
     if (g_nearby.empty()) return n + 1;
@@ -2565,59 +2453,28 @@ static bool gapViable(PlayerObject* p, WaveControl const& w, bool hold, int m) {
     return true;
 }
 
-// Gap lock's timing fix, in a tight spot. It only ever nudges the timing of a press or let-go you
-// (or the zig-zag) make: when going your way for 3 more ticks would leave no way at all through
-// what's ahead (or would hit a wall within 5 ticks) and the other way still has one, it does your
-// next press or let-go up to 8 ticks (1/30 s) early, or holds back the one you just made by up to 8
-// ticks. Once per press or let-go, and never longer, so it can't fly for you: if you don't do it
-// yourself within those 8 ticks, the wave goes back to exactly what you're pressing.
-static bool gapSafe(PlayerObject* p, WaveControl& w, bool want, float tooth) {
-    constexpr int kMaxNudge = 8;
-    if (want != w.lastWant) {
-        w.lastWant = want;
-        w.nudged = false; // a new press or let-go of yours: it may be nudged once
-    }
-    if (w.save >= 0) {
-        bool dir = w.save == 1;
-        if (dir == want) {
-            w.save = -1; // you did it too: the nudge was just a little early
-            return want;
-        }
-        if (++w.saveRun >= kMaxNudge) {
-            w.save = -1; // that's as far as a nudge goes
-            return want;
-        }
-        int tWant = ticksToHit(p, w, want, 12, 0.5f);
-        int back = 3 + std::max(4, (int)std::lround(tooth));
-        bool room = tWant > 5 && gapViable(p, w, want, back);
-        if (w.saveRun < 3 || !room) return dir;
-        w.save = -1;
-        return want;
-    }
-    if (w.nudged) return want;
-    int tWant = ticksToHit(p, w, want, 12, 0.5f);
-    int tOther = ticksToHit(p, w, !want, 12, 0.5f);
-    bool okWant = gapViable(p, w, want, 3), okOther = gapViable(p, w, !want, 3);
-    if ((!okWant && okOther) || (tWant <= 5 && tOther > tWant)) {
-        w.save = want ? 0 : 1;
-        w.saveRun = 0;
-        w.nudged = true;
-        return !want;
-    }
-    return want;
+// The most a press or let-go of yours is held back to even out the zig-zags: half a zig, 2 to 6 ticks.
+static int waveMaxHold(WaveControl const& w) {
+    float tooth = std::clamp(w.cycle * 0.5f, 2.f, 12.f);
+    return std::clamp((int)std::lround(0.5f * tooth), 2, 6);
 }
 
-// What the wave gets this tick, through Gap lock's timing fix when it's in a tight spot.
-static void emitWave(PlayLayer* pl, WaveControl& w, bool want, bool tight, float tooth) {
-    auto p = pl->m_player1;
-    bool out = want;
-    if (tight && w.speed > 0.f && w.dx > 0.f) out = gapSafe(p, w, want, tooth);
-    else w.save = -1;
-    setButton(p, out);
-    if (dualOn(pl)) setButton(pl->m_player2, out);
+// Your press or let-go reaches the wave: time the zig (or zag) it starts. `share` is how much of a
+// click the zig up should take for the line's angle; `lag` is how long it was held back.
+static void turnWave(WaveControl& w, int lag, float share) {
+    w.out = !w.out;
+    w.outStart = A.tick;
+    float fix = w.midOff * 0.25f; // back toward the line, a little each time
+    w.midOff = 0.f;
+    float base = w.out ? share * w.cycle + fix : (1.f - share) * w.cycle - fix;
+    base = std::clamp(base, 1.f, std::max(1.f, w.cycle - 1.f));
+    // and keep the holding back small: on average about half the most it may be
+    w.plan = base + 0.3f * (0.5f * (float)waveMaxHold(w) - (float)lag);
+    w.midAt = A.tick + std::max(1, (int)std::lround(w.plan * 0.5f));
 }
 
 static void waveControlStep(PlayLayer* pl) {
+    constexpr int kWallHold = 8; // the most a press or let-go waits so it doesn't clip a wall (1/30 s)
     auto p = pl->m_player1;
     bool usable = S.waveStyle == 2 && userPlaying() && !A.straightHeld && !twoPlayer(pl) && p->m_isDart &&
         !pl->m_playerDied;
@@ -2648,60 +2505,49 @@ static void waveControlStep(PlayLayer* pl) {
         look.dx = A.waveDx;
         tightSpot = traceGaps(p, look, A.waveVel);
     }
-    float safeTooth = w.lockTooth > 0.f ? w.lockTooth : std::clamp((w.avgPress + w.avgGap) * 0.5f, 4.f, 12.f);
-    if (S.waveCps > 0 && !A.waveFast) {
-        // Clicking slower than the setting: the wave gets your clicks as they are, except in a tight
-        // gap, where Gap lock fixes their timing so you don't clip the walls.
-        if (!tightSpot) {
-            stopWaveControl(pl);
-            return;
-        }
-        if (!w.active || !w.pass) {
-            float avgPress = w.avgPress, avgGap = w.avgGap, lockTooth = w.lockTooth;
-            w = WaveControl{};
-            w.avgPress = avgPress;
-            w.avgGap = avgGap;
-            w.lockTooth = lockTooth;
-            w.active = true;
-            w.pass = true;
-        }
-        w.speed = A.waveSpeed;
-        w.dx = A.waveDx;
-        emitWave(pl, w, user, true, safeTooth);
+    bool fast = S.waveCps <= 0 || A.waveFast;
+    if (!fast && !tightSpot) {
+        // clicking slower than the setting, nowhere tight: the wave gets your clicks exactly as they are
+        stopWaveControl(pl);
         return;
     }
-    if (w.active && w.pass) w.active = false; // you're spamming now: Wave control starts fresh
     if (!w.active) {
-        float avgPress = w.avgPress, avgGap = w.avgGap;
-        // start the zig-zags at the speed you're spamming right now
-        float perClick = (float)(A.wavePress[2] - A.wavePress[0]) * 0.5f;
-        if (S.waveCps > 0 && perClick >= 4.f && perClick <= 40.f) {
-            float k = perClick / std::max(1.f, avgPress + avgGap);
-            avgPress *= k;
-            avgGap *= k;
-        }
-        w = WaveControl{};
-        w.avgPress = avgPress;
-        w.avgGap = avgGap;
+        WaveControl fresh;
+        fresh.avgPress = w.avgPress;
+        fresh.avgGap = w.avgGap;
+        fresh.cycle = w.cycle;
+        w = fresh;
         w.active = true;
         w.out = isHolding(p);
         w.lastUser = user;
-        w.runStart = A.tick;
-        w.lastX = x;
-        w.lastY = y;
+        w.pendStart = w.runStart = A.tick;
+        w.outStart = A.tick - 1; // so a press or let-go that's waiting can go right away
         w.aimY = y;
-        w.intent = 2; // nothing yet: decided below
     }
+    if (fast && !w.wasFast) {
+        // you just started spamming: the rhythm starts again, at the speed you're clicking right now
+        float perClick = (float)(A.wavePress[2] - A.wavePress[0]) * 0.5f;
+        if (perClick >= 4.f && perClick <= 40.f) {
+            float k = perClick / std::max(1.f, w.avgPress + w.avgGap);
+            w.avgPress *= k;
+            w.avgGap *= k;
+            w.cycle = perClick;
+        }
+        w.clicks = 0;
+    }
+    w.wasFast = fast;
     w.speed = A.waveSpeed;
     w.dx = A.waveDx;
+    float g = p->m_isUpsideDown ? -1.f : 1.f; // holding moves against gravity
     // a press (or let-go) much longer than your usual one is on purpose
     float cycle = w.avgPress + w.avgGap;
     int holdLimit = std::clamp((int)std::lround(std::max(1.5f * w.avgPress, 0.75f * cycle)) + 2, 6, 40);
     int gapLimit = std::clamp((int)std::lround(std::max(1.5f * w.avgGap, 0.75f * cycle)) + 2, 6, 40);
+    float share = std::clamp((1.f + w.steer) * 0.5f, 0.1f, 0.9f);
     if (user != w.lastUser) {
         int len = A.tick - w.runStart;
         if (w.lastUser) {
-            // a press just ended (a long one still tells the angle if clicking goes on after it)
+            // a press just ended
             w.pressLen = len <= 40 ? len : 0;
             if (len <= 40) w.avgPress = w.avgPress * 0.7f + (float)len * 0.3f;
         }
@@ -2709,184 +2555,79 @@ static void waveControlStep(PlayLayer* pl) {
             // a let-go just ended: one whole click (press + let-go) is done
             if (len <= 40) w.avgGap = w.avgGap * 0.7f + (float)len * 0.3f;
             if (len <= gapLimit && w.pressLen > 0) {
-                float share = (float)w.pressLen / (float)(w.pressLen + len);
-                w.duty += (share - w.duty) * (w.clicks < 3 ? 0.6f : 0.35f); // quicker for the first clicks
+                float held = (float)w.pressLen / (float)(w.pressLen + len);
+                w.duty += (held - w.duty) * (w.clicks < 3 ? 0.6f : 0.2f); // quicker for the first clicks
+                w.cycle = w.cycle * 0.8f + (float)(w.pressLen + len) * 0.2f;
                 ++w.clicks;
             }
             w.pressLen = 0;
         }
+        // your last press or let-go was still being held back: it goes now, so none is ever lost
+        if (w.out != w.lastUser) turnWave(w, A.tick - w.pendStart, share);
+        w.pendStart = A.tick;
         w.runStart = A.tick;
         w.lastUser = user;
     }
     int run = A.tick - w.runStart;
-    int intentNow = run > (user ? holdLimit : gapLimit) ? (user ? 1 : -1) : 0;
-    if (intentNow != 0) w.intentRun = run;
-    float g = p->m_isUpsideDown ? -1.f : 1.f; // holding moves against gravity
-    float aim;
-    int tunnelCap = 0;
-    if (intentNow != 0) {
-        // holding or letting go on purpose: straight along the diagonal
-        w.intent = intentNow;
+    bool onPurpose = run > (user ? holdLimit : gapLimit);
+    if (run > 2 * std::max(holdLimit, gapLimit)) w.clicks = 0; // after a long hold or let-go the rhythm starts again
+    // the angle: -1 straight down .. 1 straight up, in steps of an eighth so it holds steady (it
+    // only moves to another step once your clicks clearly ask for it); nearly even clicks: flat
+    float wanted = 2.f * w.duty - 1.f;
+    if (std::abs(wanted - w.steer) > 0.09f) {
+        float step = std::round(wanted * 8.f) / 8.f;
+        w.steer = std::abs(wanted) < 0.2f ? 0.f : std::clamp(step, -1.f, 1.f);
+    }
+    float steer = w.steer;
+    if (onPurpose || w.clicks < 2) {
+        // holding or letting go on purpose (or just starting to spam): the line starts again from here
         w.aimY = y;
-        aim = y + (float)intentNow * g * w.speed * 6.f; // exactly your hold or let-go, tunnel or not
+        w.midOff = 0.f;
     }
     else {
-        if (w.intent != 0) {
-            // back to clicking: start a fresh line here, flat until your clicks say otherwise
-            w.intent = 0;
-            w.aimY = y;
-            w.toothLeft = 0;
-            w.out = !user; // the first zig goes the way you just clicked
-            w.cycle = 0.f;
-            w.carry = 0.f;
-            w.midOff = 0.f;
-            if (w.intentRun > 2 * std::max(holdLimit, gapLimit)) {
-                // after a long hold or let-go: start flat until your clicks say otherwise
-                w.duty = 0.5f;
-                w.clicks = 0;
-                w.steer = 0.f;
-            }
-            // You just let go of a hold (or pressed after a let-go). Until you click again it can't
-            // tell spam from a turn, so the wave simply goes the way your button says.
-            // (the same when a wave part starts, so entering wave or respawning never zig-zags on its own)
-            w.follow = true;
-            w.followUser = user;
-        }
-        if (w.follow) {
-            if (user == w.followUser) {
-                w.out = user;
-                w.aimY = y;
-                w.dwell = 0;
-                emitWave(pl, w, w.out, tightSpot, safeTooth);
-                return;
-            }
-            // you clicked again: you're spamming, start the zig-zags from here, your way first
-            w.follow = false;
-            w.aimY = y;
-            w.toothLeft = 0;
-            w.out = !user;
-            w.cycle = 0.f;
-            w.carry = 0.f;
-            w.midOff = 0.f;
-            w.dwell = S.waveZig + 12; // free to turn right away
-        }
-        // the angle: -1 straight down .. 1 straight up, in steps of an eighth so it holds steady (it
-        // only moves to another step once your clicks clearly ask for it); nearly even clicks: flat
-        float wanted = 2.f * w.duty - 1.f;
-        if (std::abs(wanted - w.steer) > 0.09f) {
-            float step = std::round(wanted * 8.f) / 8.f;
-            w.steer = std::abs(wanted) < 0.2f ? 0.f : std::clamp(step, -1.f, 1.f);
-        }
-        float steer = w.steer;
-        // how long one zig (or zag) is: your setting, or half of one of your clicks. For Even it's a
-        // whole number of ticks and only changes when your speed clearly does, so every zig-zag
-        // is the same size instead of following each click's little wobble.
-        float tooth = S.waveZig > 0 ? (float)S.waveZig : std::clamp((w.avgPress + w.avgGap) * 0.5f, 2.f, 12.f);
-        if (S.waveZig <= 0 && S.waveLook == 0) {
-            if (w.lockTooth <= 0.f || std::abs(tooth - w.lockTooth) > 0.12f * w.lockTooth + 0.5f)
-                w.lockTooth = std::max(2.f, std::round(tooth));
-            tooth = w.lockTooth;
-        }
-        // In a tight spot the tunnel guide sets the angle instead: the same zig-zags at your speed,
-        // only split between up and down so they go through the gap. No clicks of its own.
-        float tunnelV = 0.f;
-        bool tunnel = false;
-        if (S.tunnelGuide && S.waveLook != 2 && w.speed > 0.f) {
-            float amp = 0.5f * tooth * w.speed; // how far a zig-zag swings either side of its line
+        if (tightSpot && fast && w.speed > 0.f) {
+            // Gap lock: line the zig-zags up on a way through the gap you're heading for (your
+            // clicks still decide; this only changes which tick each of them lands on)
+            float amp = 0.5f * std::clamp(w.cycle * 0.5f, 2.f, 12.f) * w.speed;
             float yc = std::clamp(w.aimY, y - amp - 2.f, y + amp + 2.f);
-            tunnel = planGaps(p, w, yc, steer * g * w.speed, amp, tunnelV);
-            if (tunnel) {
-                steer = std::clamp(tunnelV * g / w.speed, -1.f, 1.f);
+            float v = 0.f;
+            if (planGaps(p, w, yc, steer * g * w.speed, amp, v)) {
+                steer = std::clamp(v * g / w.speed, -1.f, 1.f);
                 w.aimY = yc;
             }
         }
         w.aimY += steer * g * w.speed;
+        w.aimY += (y - w.aimY) * 0.01f; // slowly follows where you actually go, so it never fights you for long
         w.aimY = std::clamp(w.aimY, y - 24.f, y + 24.f);
-        aim = w.aimY;
-        if (S.tunnelGuide && S.waveLook == 2) aim = guideWave(p, w, aim, true, &tunnelCap);
-        if (S.waveLook != 2 && w.speed > 0.f) {
-            // Even (or Human): zigs and zags at the speed you spam, sized so the wave stays on the
-            // line. Human adds a little natural unevenness and lets the line drift slightly.
-            bool human = S.waveLook == 1;
-            // In a tight spot, a zig that would run into a wall before it's due to end (a sharp
-            // peak or dip in a slope tunnel) turns early, once it has gone at least a third of a
-            // zig-zag, and only if turning doesn't hit anything. That's the same click a bit sooner,
-            // not an extra one.
-            int toothTicks = std::max(1, (int)std::lround(tooth));
-            if (tunnel && w.toothLeft > 0 && w.toothLen > 0 && w.toothLen - w.toothLeft >= std::max(2, (int)std::lround(tooth / 3.f)) &&
-                straightHits(p, w, w.out, w.toothLeft, 1.f) && !straightHits(p, w, !w.out, toothTicks, 0.f)) {
-                w.toothLeft = 0;
-                w.carry = 0.f;
+    }
+    if (A.tick == w.midAt && w.speed > 0.f) w.midOff = (w.aimY - y) * g / w.speed;
+    share = std::clamp((1.f + steer) * 0.5f, 0.1f, 0.9f);
+    if (w.out != user && A.tick > w.outStart) {
+        // a press or let-go of yours is waiting: does it reach the wave this tick?
+        int held = A.tick - w.pendStart;
+        bool go = true;
+        if (fast && w.clicks >= 2) {
+            float due = w.plan;
+            if (S.waveLook == 1) {
+                // Human: only half way to even
+                float early = (float)(w.pendStart - w.outStart);
+                due = early + 0.5f * std::max(0.f, w.plan - early);
             }
-            if (w.toothLeft <= 0) {
-                bool up = !w.out;
-                float base = 2.f * tooth;
-                if (up || w.cycle <= 0.f) {
-                    if (human) {
-                        float jitter = 0.6f + 0.9f * rnd01(); // this click 40% shorter to 50% longer
-                        w.cycle = w.cycle > 0.f ? 0.3f * w.cycle + 0.7f * base * jitter : base * jitter;
-                        w.wander = w.wander * 0.85f + (rnd01() - 0.5f) * 0.6f * w.speed;
-                    }
-                    else {
-                        w.cycle = base;
-                        w.wander = 0.f;
-                    }
-                    // The zig and zag of a pair are planned together: the angle sets how the pair is
-                    // split, and the course correction shifts time from one to the other, so every
-                    // pair lasts exactly as long as the last. Halfway through a zig or zag an even
-                    // zig-zag is right on the line, so that's where how far off it is was measured.
-                    float share = (1.f + steer) * 0.5f;
-                    if (human) share += (rnd01() - 0.5f) * 0.12f;
-                    share = std::clamp(share, 0.f, 1.f);
-                    // back onto the line: quicker for Even, quickest in a tight spot
-                    float fix = w.midOff * (tunnel ? 0.35f : human ? 0.2f : 0.3f);
-                    w.midOff = 0.f;
-                    float upLen = std::clamp(share * w.cycle + fix, 1.f, std::max(1.f, w.cycle - 1.f));
-                    w.zigLen = upLen;
-                    w.zagLen = w.cycle - upLen;
-                }
-                float len = up ? w.zigLen : w.zagLen;
-                if (human) len *= 0.85f + 0.3f * rnd01();
-                len = std::clamp(len, 1.f, base * 1.5f);
-                int ticks = (int)std::floor(len + w.carry);
-                if (tunnel && w.lateTurn < 8 * toothTicks && straightHits(p, w, up, std::clamp(ticks, 1, toothTicks), 1.f) &&
-                    !straightHits(p, w, !up, 2, 0.f)) {
-                    // Turning now would run into a wall (say the zig-zag is hugging a slope going the
-                    // same way): keep going this way one more tick and look again. A click later, not
-                    // an extra one.
-                    ++w.lateTurn;
-                    w.toothLeft = 1;
-                    w.toothLen = 0;
-                }
-                else {
-                    w.lateTurn = 0;
-                    w.carry = std::clamp(len + w.carry - (float)ticks, 0.f, 0.999f);
-                    w.toothLeft = std::max(1, ticks);
-                    w.toothLen = w.toothLeft;
-                    w.out = up;
-                    w.dwell = 0;
-                }
-            }
-            if (w.toothLeft == w.toothLen - w.toothLen / 2) w.midOff = ((aim + w.wander) - y) * g / w.speed;
-            --w.toothLeft;
-            emitWave(pl, w, w.out, tightSpot, tooth);
-            return;
+            go = held >= waveMaxHold(w) || (float)(A.tick - w.outStart) + 0.5f >= due;
         }
+        if (tightSpot && w.speed > 0.f && w.dx > 0.f) {
+            int keepHit = ticksToHit(p, w, w.out, 12, 0.5f); // going on as it is
+            int yourHit = ticksToHit(p, w, user, 12, 0.5f);  // doing your press or let-go now
+            if (keepHit <= 2) go = true; // never held back into a wall
+            else if (held < kWallHold &&
+                ((yourHit <= 5 && keepHit > yourHit) || (!gapViable(p, w, user, 3) && gapViable(p, w, w.out, 3))))
+                go = false; // it would clip a wall (or leave no way through): it waits a moment
+            else if (!go && keepHit <= 3) go = true;
+        }
+        if (go) turnWave(w, held, share);
     }
-    w.toothLeft = 0;
-    w.cycle = 0.f;
-    // Tiny, a tunnel, or a hold / let-go on purpose: follow the line tick by tick
-    bool want = (aim - y) * g > 0.f;
-    ++w.dwell;
-    int zig = S.waveLook == 2 ? (S.waveZig > 0 ? S.waveZig : 1)
-                              : (S.waveZig > 0 ? S.waveZig : (int)std::lround(std::clamp((w.avgPress + w.avgGap) * 0.5f, 2.f, 12.f)));
-    if (tunnelCap > 0) zig = std::min(zig, tunnelCap);
-    if (w.intent != 0) zig = 1; // a hold or let-go on purpose turns straight away
-    if (want != w.out && w.dwell >= zig) {
-        w.out = want;
-        w.dwell = 0;
-    }
-    emitWave(pl, w, w.out, tightSpot, safeTooth);
+    setButton(p, w.out);
+    if (dualOn(pl)) setButton(pl->m_player2, w.out);
 }
 
 // ------------------------------------------------------------------ swing control
@@ -3480,7 +3221,6 @@ static void freshStart(PlayLayer* pl, char const* why) {
     A.presses.clear();
     A.held.fill(false);
     A.wc.active = false;
-    A.wc.follow = false;
     A.wavePress.fill(-1000);
     A.waveFast = false;
     A.waveSeen = false;
