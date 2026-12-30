@@ -2257,20 +2257,24 @@ static void waveControlStep(PlayLayer* pl) {
     if (dxs > 0.01f && dxs < 20.f) w.dx = w.dx > 0.f ? w.dx * 0.8f + dxs * 0.2f : dxs;
     w.lastX = x;
     w.lastY = y;
-    // a press (or let-go) much longer than your usual one is on purpose
-    float cycle = w.avgPress + w.avgGap;
-    int holdLimit = std::clamp((int)std::lround(std::max(1.5f * w.avgPress, 0.75f * cycle)) + 2, 6, 40);
-    int gapLimit = std::clamp((int)std::lround(std::max(1.5f * w.avgGap, 0.75f * cycle)) + 2, 6, 40);
+    // A press (or let-go) clearly longer than your usual one is on purpose: a quarter longer plus 2
+    // ticks (at least 4 more), never more than 24 ticks (1/10 s), so stopping the spam is noticed fast.
+    auto onPurposeAfter = [](float usual) {
+        return std::clamp((int)std::lround(std::max(1.25f * usual + 2.f, usual + 4.f)), 5, 24);
+    };
+    int holdLimit = onPurposeAfter(w.avgPress);
+    int gapLimit = onPurposeAfter(w.avgGap);
     if (user != w.lastUser) {
         int len = A.tick - w.runStart;
         if (w.lastUser) {
             // a press just ended (a long one still tells the angle if clicking goes on after it)
             w.pressLen = len <= 40 ? len : 0;
-            if (len <= 40) w.avgPress = w.avgPress * 0.7f + (float)len * 0.3f;
+            // only spam presses count toward your usual one (not holds on purpose, they'd make it slower to notice the next)
+            if (len <= holdLimit + 4) w.avgPress = w.avgPress * 0.7f + (float)len * 0.3f;
         }
         else {
             // a let-go just ended: one whole click (press + let-go) is done
-            if (len <= 40) w.avgGap = w.avgGap * 0.7f + (float)len * 0.3f;
+            if (len <= gapLimit + 4) w.avgGap = w.avgGap * 0.7f + (float)len * 0.3f; // the same for let-gos
             if (len <= gapLimit && w.pressLen > 0) {
                 float share = (float)w.pressLen / (float)(w.pressLen + len);
                 w.duty += (share - w.duty) * (w.clicks < 3 ? 0.6f : 0.35f); // quicker for the first clicks
@@ -2284,6 +2288,11 @@ static void waveControlStep(PlayLayer* pl) {
     int run = A.tick - w.runStart;
     int intentNow = run > (user ? holdLimit : gapLimit) ? (user ? 1 : -1) : 0;
     if (intentNow != 0) w.intentRun = run;
+    // Your press or let-go is already longer than usual: you're probably stopping. Until that's
+    // certain the zig-zags carry on underneath, but the wave already goes your way, so it never
+    // keeps spamming after you stop. (If it was just a slow click, the zig-zags pick up again.)
+    float usualRun = user ? w.avgPress : w.avgGap;
+    bool late = intentNow == 0 && (float)run > std::max(1.1f * usualRun + 2.f, usualRun + 3.f);
     float g = p->m_isUpsideDown ? -1.f : 1.f; // holding moves against gravity
     float aim;
     int tunnelCap = 0;
@@ -2395,8 +2404,9 @@ static void waveControlStep(PlayLayer* pl) {
             }
             if (w.toothLeft == w.toothLen - w.toothLen / 2) w.midOff = ((aim + w.wander) - y) * g / w.speed;
             --w.toothLeft;
-            setButton(p, w.out);
-            if (dualOn(pl)) setButton(pl->m_player2, w.out);
+            bool o = late ? user : w.out;
+            setButton(p, o);
+            if (dualOn(pl)) setButton(pl->m_player2, o);
             return;
         }
     }
@@ -2413,8 +2423,9 @@ static void waveControlStep(PlayLayer* pl) {
         w.out = want;
         w.dwell = 0;
     }
-    setButton(p, w.out);
-    if (dualOn(pl)) setButton(pl->m_player2, w.out);
+    bool o = late ? user : w.out;
+    setButton(p, o);
+    if (dualOn(pl)) setButton(pl->m_player2, o);
 }
 
 // ------------------------------------------------------------------ swing control
